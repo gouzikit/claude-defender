@@ -38,6 +38,12 @@
 </p>
 
 <p>
+  <b>简体中文</b> · <a href="README.en.md">English</a> ·
+  <a href="https://gouzikit.github.io/claude-defender/">🌐 在线交互体验台</a> ·
+  <a href="CHANGELOG.md">更新日志</a>
+</p>
+
+<p>
   <a href="#-30-秒选模式小白直达">30 秒选模式</a> ·
   <a href="#-三大模式一键安装指南">一键安装</a> ·
   <a href="#-为什么选-claude-defender">核心亮点</a> ·
@@ -125,7 +131,7 @@ node scripts/claude-defender.mjs wizard
 > 适用：主力开发机，**1 账号 = 1 独立本地端口 = 1 静态住宅 ISP + 1 独立 Chrome 目录 + 1 独立 `~/.claude-N`**。
 
 #### 第 1 步：准备你的静态住宅 ISP 列表（可选）
-在本地建一个临时文件 `proxies.txt`（每行一条，支持 `http://`、`socks5://`、`IP:端口:账号:密码`，**严禁提交 Git**）：
+直接复制示例文件 `cp examples/proxies.example.txt proxies.txt`（每行一条，支持 `http://`、`socks5://`、`IP:端口:账号:密码`，**严禁提交 Git**）：
 ```text
 http://用户名:密码@198.51.100.10:20001
 http://用户名:密码@198.51.100.11:20002
@@ -427,8 +433,13 @@ flowchart LR
 claude-defender/
 ├── assets/
 │   ├── banner.jpg                            # 16:9 中文高传播主封面壁纸
-│   ├── banner-en.jpg                         # 16:9 英文暗色极简封面备选
+│   ├── banner-en.jpg                         # 16:9 英文暗色极简封面（README.en.md 使用）
 │   └── mascot.jpg                            # 1:1 守护者动漫拟人吉祥物
+├── docs/
+│   └── index.html                            # GitHub Pages 在线体验台（纯前端零上传）
+├── examples/
+│   ├── proxies.example.txt                   # 静态住宅 ISP 代理示例模板
+│   └── .claude-slot.example                  # 项目级自动选号配置示例
 ├── install/                                  # 三大模式小白一键装配脚本
 │   ├── local-setup.ps1                       # 路线 A · Windows 一键装配
 │   ├── local-setup.sh                        # 路线 A · macOS / Linux 一键装配
@@ -456,7 +467,9 @@ claude-defender/
 │           ├── firewall-and-ipv4.md          # 全机 IPv4-Only 与三平台防火墙 Kill-Switch
 │           ├── account-lifecycle-and-recovery.md # 订阅渠道、冷启动、申诉与痕迹清理
 │           └── redlines-and-checklist.md     # 防封底线、验收矩阵与高频排障手册
-├── README.md
+├── README.md                                 # 中文主文档
+├── README.en.md                              # English Documentation
+├── CHANGELOG.md                              # 版本更新日志
 └── LICENSE
 ```
 

@@ -1,0 +1,282 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Claude Defender · 在线交互体验台 (Online Playground)</title>
+<meta name="description" content="Claude Defender 在线体验：30 秒隔离路线测评、纯前端本地 Clash Verge 防封脚本生成器、安全体检仪表盘预览。零数据上传。" />
+<style>
+  :root {
+    --bg: #0B1020; --surface: #121A30; --surface2: #182341; --border: #25355B;
+    --text: #EDF2FF; --muted: #94A3B8; --coral: #E8956B; --cyan: #22D3EE;
+    --green: #10B981; --amber: #F59E0B; --red: #EF4444;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"PingFang SC","Microsoft YaHei",sans-serif; background: radial-gradient(circle at 12% 8%, #1A264A 0%, #0B1020 58%); color: var(--text); line-height: 1.6; }
+  .wrap { max-width: 1040px; margin: 0 auto; padding: 28px 18px 64px; }
+  .top { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 16px; background: linear-gradient(135deg, rgba(24,36,68,.92), rgba(13,20,38,.96)); border: 1px solid var(--border); border-radius: 18px; padding: 22px 26px; box-shadow: 0 20px 50px rgba(0,0,0,.35); }
+  .top h1 { margin: 0 0 6px; font-size: 26px; display: flex; align-items: center; gap: 10px; }
+  .top p { margin: 0; color: var(--muted); font-size: 14px; }
+  .badges { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+  .badge { font-size: 12px; padding: 3px 10px; border-radius: 999px; background: rgba(34,211,238,.12); color: var(--cyan); border: 1px solid rgba(34,211,238,.3); }
+  .badge.coral { background: rgba(232,149,107,.14); color: var(--coral); border-color: rgba(232,149,107,.35); }
+  .badge.green { background: rgba(16,185,129,.14); color: #34D399; border-color: rgba(16,185,129,.35); }
+  .cta { display: flex; gap: 10px; flex-wrap: wrap; }
+  .btn { cursor: pointer; border: 1px solid var(--border); background: var(--surface2); color: var(--text); padding: 9px 16px; border-radius: 10px; font-size: 13px; font-weight: 600; text-decoration: none; transition: .18s; }
+  .btn:hover { border-color: var(--coral); transform: translateY(-1px); }
+  .btn.primary { background: linear-gradient(135deg, #E8956B, #D97757); color: #120E0C; border-color: transparent; }
+  .tabs { display: flex; flex-wrap: wrap; gap: 10px; margin: 22px 0 16px; }
+  .tab { cursor: pointer; padding: 10px 18px; border-radius: 12px; border: 1px solid var(--border); background: var(--surface); color: var(--muted); font-weight: 600; font-size: 14px; transition: .18s; }
+  .tab.active { background: rgba(232,149,107,.16); color: var(--coral); border-color: rgba(232,149,107,.6); }
+  .panel { display: none; background: var(--surface); border: 1px solid var(--border); border-radius: 16px; padding: 22px; }
+  .panel.active { display: block; }
+  h2 { margin: 0 0 8px; font-size: 18px; }
+  .sub { margin: 0 0 18px; color: var(--muted); font-size: 13px; }
+  .qgrid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 14px; }
+  .field { background: rgba(11,16,32,.55); border: 1px solid var(--border); border-radius: 12px; padding: 14px; }
+  .field label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 8px; font-weight: 600; }
+  select, input, textarea { width: 100%; background: #0B1020; color: var(--text); border: 1px solid var(--border); border-radius: 9px; padding: 9px 11px; font-size: 13px; font-family: inherit; }
+  textarea { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; min-height: 120px; resize: vertical; }
+  .result-box { margin-top: 18px; background: linear-gradient(135deg, rgba(16,185,129,.12), rgba(34,211,238,.08)); border: 1px solid rgba(16,185,129,.4); border-radius: 14px; padding: 18px; }
+  .result-box h3 { margin: 0 0 8px; font-size: 17px; color: #34D399; }
+  pre { background: #070B16; border: 1px solid var(--border); border-radius: 10px; padding: 14px; overflow-x: auto; font-size: 12.5px; color: #CFE1FF; margin: 10px 0 0; }
+  .row { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; margin-top: 12px; }
+  .privacy-note { font-size: 12px; color: #34D399; background: rgba(16,185,129,.1); border: 1px solid rgba(16,185,129,.3); padding: 8px 12px; border-radius: 10px; margin-bottom: 14px; }
+  .kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; margin-bottom: 16px; }
+  .kpi { background: #0B1020; border: 1px solid var(--border); border-radius: 12px; padding: 14px; }
+  .kpi span { font-size: 12px; color: var(--muted); display: block; }
+  .kpi strong { font-size: 20px; color: #34D399; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; padding: 9px 10px; border-bottom: 1px solid rgba(37,53,91,.65); }
+  th { color: var(--muted); font-size: 12px; }
+  .pill { display: inline-block; padding: 2px 9px; border-radius: 999px; font-size: 12px; font-weight: 600; background: rgba(16,185,129,.16); color: #34D399; }
+  footer { margin-top: 28px; text-align: center; color: var(--muted); font-size: 12px; }
+  footer a { color: var(--coral); text-decoration: none; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="top">
+    <div>
+      <h1>🛡️ Claude Defender · 在线体验台</h1>
+      <p>100% 浏览器本地运行，零后端、零数据上传 — 30 秒选出最稳防封路线，在线生成 Clash Verge 防泄露脚本</p>
+      <div class="badges">
+        <span class="badge coral">1 账号 = 1 独立静态 ISP</span>
+        <span class="badge">Fail-Closed 证据门禁</span>
+        <span class="badge green">Local · Docker · VM · VPS</span>
+      </div>
+    </div>
+    <div class="cta">
+      <a class="btn primary" href="https://github.com/gouzikit/claude-defender" target="_blank" rel="noopener">⭐ Star on GitHub</a>
+      <button class="btn" onclick="copyText('npx skills add gouzikit/claude-defender', this)">📋 复制 Skill 安装命令</button>
+    </div>
+  </div>
+
+  <div class="tabs">
+    <button class="tab active" data-tab="quiz">🎯 30 秒路线推荐器</button>
+    <button class="tab" data-tab="clash">⚙️ 在线 Clash 防封脚本生成器</button>
+    <button class="tab" data-tab="demo">📊 HTML 体检仪表盘预览</button>
+  </div>
+
+  <!-- Tab 1: Interactive Route Recommender -->
+  <section id="tab-quiz" class="panel active">
+    <h2>🎯 30 秒匹配你的最优防封路线</h2>
+    <p class="sub">根据你的设备、账号数量与风控历史，实时生成最稳的落地路线和开箱即用一键命令。</p>
+    <div class="qgrid">
+      <div class="field">
+        <label>1. 你的主力操作系统</label>
+        <select id="q-os">
+          <option value="win">Windows</option>
+          <option value="mac">macOS</option>
+          <option value="linux">Linux</option>
+        </select>
+      </div>
+      <div class="field">
+        <label>2. Claude 账号数量</label>
+        <select id="q-count">
+          <option value="multi">2~10 个多账号切换</option>
+          <option value="single">仅 1 个主力账号</option>
+        </select>
+      </div>
+      <div class="field">
+        <label>3. 同机是否有过封号 / 杂乱残留</label>
+        <select id="q-history">
+          <option value="clean">干净 / 首次规范配置</option>
+          <option value="flagged">同机反复触发风控或残留复杂</option>
+        </select>
+      </div>
+      <div class="field">
+        <label>4. 是否需要 24/7 后台挂机或手机远控</label>
+        <select id="q-remote">
+          <option value="local">主要在本机写代码</option>
+          <option value="docker">本机已装 Docker，偏好轻量容器</option>
+          <option value="vps">需要 24/7 后台运行或手机远程操控</option>
+        </select>
+      </div>
+    </div>
+    <div id="quiz-out" class="result-box"></div>
+  </section>
+
+  <!-- Tab 2: 100% Client-Side Clash Script Generator -->
+  <section id="tab-clash" class="panel">
+    <h2>⚙️ Clash Verge Rev 多端口防封脚本在线生成器</h2>
+    <p class="sub">自动分配独立本地端口（避开 7897/7899/7900），内置防中国/香港 DNS 泄露、封堵 QUIC (UDP 443)、禁 IPv6 与机场前置故障转移。</p>
+    <div class="privacy-note">🔒 隐私保证：本生成器完全在你的浏览器本地 JS 中运行，不会向任何服务器发送你输入的代理地址。默认预填 RFC 5737 示例 IP，可直接点击生成试玩。</div>
+    <div class="qgrid" style="margin-bottom:12px;">
+      <div class="field">
+        <label>本地起始端口</label>
+        <input id="c-port" type="number" value="7898" min="1025" max="60000" />
+      </div>
+      <div class="field">
+        <label>机场前置中转组名</label>
+        <input id="c-relay" type="text" value="AI前置中转" />
+      </div>
+    </div>
+    <div class="field">
+      <label>静态住宅 ISP 列表（每行一条：http://账密@IP:端口、socks5://... 或 IP:端口:账号:密码）</label>
+      <textarea id="c-input">http://demo_user1:demo_pass1@198.51.100.10:20001
+http://demo_user2:demo_pass2@198.51.100.11:20002
+socks5://demo_user3:demo_pass3@203.0.113.20:20003</textarea>
+    </div>
+    <div class="row">
+      <button class="btn primary" onclick="genClash()">⚡ 生成 Script.js</button>
+      <button class="btn" onclick="copyClash(this)">📋 复制生成结果</button>
+      <span id="c-map" style="font-size:12px;color:var(--muted);"></span>
+    </div>
+    <pre id="c-out">// 点击上方「生成 Script.js」即可实时预览 Clash Verge Rev 全局扩展脚本...</pre>
+  </section>
+
+  <!-- Tab 3: Audit Dashboard Preview -->
+  <section id="tab-demo" class="panel">
+    <h2>📊 <code>audit --html --open</code> 本地安全体检仪表盘效果预览</h2>
+    <p class="sub">运行 <code>node scripts/claude-defender.mjs audit --ports 7898,7901,7902 --html --open</code> 即可在本机零依赖生成同款离线报告。</p>
+    <div class="kpi-grid">
+      <div class="kpi"><span>体检结论</span><strong>PASS · 100/100</strong></div>
+      <div class="kpi"><span>系统时区对齐</span><strong>America/New_York</strong></div>
+      <div class="kpi"><span>公网 IPv6 泄露</span><strong>0 泄露</strong></div>
+      <div class="kpi"><span>浏览器 DoH / WebRTC</span><strong>全部已加固</strong></div>
+    </div>
+    <table>
+      <thead><tr><th>槽位</th><th>本地端口</th><th>实测出口（示例 IP）</th><th>出口时区</th><th>Cloudflare 节点</th><th>状态</th></tr></thead>
+      <tbody>
+        <tr><td><code>default</code></td><td><code>127.0.0.1:7898</code></td><td>US · <code>198.51.100.10</code></td><td><code>America/New_York</code></td><td><code>IAD</code></td><td><span class="pill">PASS · 独立</span></td></tr>
+        <tr><td><code>2</code></td><td><code>127.0.0.1:7901</code></td><td>US · <code>198.51.100.11</code></td><td><code>America/New_York</code></td><td><code>EWR</code></td><td><span class="pill">PASS · 独立</span></td></tr>
+        <tr><td><code>3</code></td><td><code>127.0.0.1:7902</code></td><td>US · <code>203.0.113.20</code></td><td><code>America/New_York</code></td><td><code>EWR</code></td><td><span class="pill">PASS · 独立</span></td></tr>
+      </tbody>
+    </table>
+    <div class="row">
+      <button class="btn primary" onclick="copyText('node scripts/claude-defender.mjs audit --ports 7898,7901,7902 --html --open', this)">📋 复制体检命令</button>
+    </div>
+  </section>
+
+  <footer>
+    Open-Source MIT · <a href="https://github.com/gouzikit/claude-defender" target="_blank" rel="noopener">gouzikit/claude-defender</a> · 搭配多账号自动调度工具 <a href="https://github.com/gouzikit/loop" target="_blank" rel="noopener">gouzikit/loop</a> 使用更佳
+  </footer>
+</div>
+
+<script>
+const RESERVED = new Set([7897, 7899, 7900]);
+
+document.querySelectorAll('.tab').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    document.querySelectorAll('.tab').forEach((b) => b.classList.remove('active'));
+    document.querySelectorAll('.panel').forEach((p) => p.classList.remove('active'));
+    btn.classList.add('active');
+    document.getElementById('tab-' + btn.dataset.tab).classList.add('active');
+  });
+});
+
+function copyText(text, btn) {
+  navigator.clipboard.writeText(text).then(() => {
+    const old = btn.textContent;
+    btn.textContent = '✅ 已复制！';
+    setTimeout(() => { btn.textContent = old; }, 1600);
+  });
+}
+
+function updateQuiz() {
+  const os = document.getElementById('q-os').value;
+  const count = document.getElementById('q-count').value;
+  const history = document.getElementById('q-history').value;
+  const remote = document.getElementById('q-remote').value;
+
+  let title = '', desc = '', cmd = '';
+  if (remote === 'vps') {
+    title = '🅲 推荐：路线 C（海外独立 VPS 远端开发机）';
+    desc = '登录、OAuth 与 Claude Code 全留在海外同一原生环境，脚本自动补 4G Swap 防 OOM、禁 IPv6、对齐时区并生成 Remote-SSH 保活配置。';
+    cmd = 'git clone https://github.com/gouzikit/claude-defender.git && cd claude-defender\nsudo bash install/vps-bootstrap.sh --mode native --enable-ufw --install-claude';
+  } else if (history === 'flagged' && remote !== 'docker') {
+    title = '🅱️ 推荐：路线 B2（轻量化 Linux 虚拟机 / Cage 隔离）';
+    desc = 'OS 级彻底切断宿主机设备指纹与网络残留，内置 UFW Fail-Closed 仅放行宿主机单代理端口；多账号克隆还附带防撞重置脚本。';
+    cmd = 'git clone https://github.com/gouzikit/claude-defender.git && cd claude-defender\nsudo bash install/vm-bootstrap.sh --proxy http://192.168.122.1:7898 --tz America/New_York --enable-killswitch';
+  } else if (remote === 'docker') {
+    title = '🐳 推荐：路线 B1（Docker 轻量一机多开隔离舱）';
+    desc = '比传统 VM 轻 10 倍，每容器随机主机名 + 独立配置卷 + 禁 IPv6 + 启动前强制过 Fail-Closed 门禁。';
+    cmd = os === 'win'
+      ? 'git clone https://github.com/gouzikit/claude-defender.git && cd claude-defender\npowershell -ExecutionPolicy Bypass -File install\\docker\\docker-launch.ps1 -Slot 2 -Proxy http://host.docker.internal:7901'
+      : 'git clone https://github.com/gouzikit/claude-defender.git && cd claude-defender\nbash install/docker/docker-launch.sh --slot 2 --proxy http://host.docker.internal:7901';
+  } else {
+    title = '🅰️ 推荐：路线 A（本机多槽位强隔离 · 零性能损耗）';
+    desc = count === 'multi'
+      ? '1 账号 = 1 本地端口 = 1 静态住宅 ISP + 独立 Chrome + Fail-Closed 门禁 + .claude-slot 自动切号，直接操作本机项目最快最稳。'
+      : '固定干净静态住宅出口 + 自动关遥测 + DoH/WebRTC 加固 + SessionStart 防泄露哨兵 Hook，5 分钟配完一劳永逸。';
+    cmd = os === 'win'
+      ? 'git clone https://github.com/gouzikit/claude-defender.git && cd claude-defender\npowershell -ExecutionPolicy Bypass -File install\\local-setup.ps1 -ProxiesFile .\\examples\\proxies.example.txt -DryRun\n# 或直接运行交互向导：node scripts\\claude-defender.mjs wizard'
+      : 'git clone https://github.com/gouzikit/claude-defender.git && cd claude-defender\nbash install/local-setup.sh --proxies ./examples/proxies.example.txt --dry-run\n# 或直接运行交互向导：node scripts/claude-defender.mjs wizard';
+  }
+
+  const out = document.getElementById('quiz-out');
+  out.innerHTML = '';
+  const h3 = document.createElement('h3'); h3.textContent = title;
+  const p = document.createElement('p'); p.style.margin = '0 0 8px'; p.style.fontSize = '13px'; p.textContent = desc;
+  const pre = document.createElement('pre'); pre.textContent = cmd;
+  const row = document.createElement('div'); row.className = 'row';
+  const b = document.createElement('button'); b.className = 'btn primary'; b.textContent = '📋 复制一键命令';
+  b.onclick = () => copyText(cmd, b);
+  row.appendChild(b);
+  out.append(h3, p, pre, row);
+}
+
+['q-os', 'q-count', 'q-history', 'q-remote'].forEach((id) => {
+  document.getElementById(id).addEventListener('change', updateQuiz);
+});
+updateQuiz();
+
+function parseLine(raw) {
+  const line = raw.trim();
+  if (!line || line.startsWith('#') || line.startsWith('//')) return null;
+  if (/^(?:https?|socks5h?):\/\//i.test(line)) {
+    const u = new URL(line);
+    const port = Number(u.port) || (u.protocol.startsWith('socks') ? 1080 : (u.protocol === 'https:' ? 443 : 80));
+    return { type: u.protocol.startsWith('socks') ? 'socks5' : 'http', server: u.hostname, port, username: decodeURIComponent(u.username || ''), password: decodeURIComponent(u.password || '') };
+  }
+  const parts = line.split(':');
+  if (parts.length === 2 || parts.length >= 4) {
+    return { type: 'http', server: parts[0], port: Number(parts[1]), username: parts[2] || '', password: parts.slice(3).join(':') || '' };
+  }
+  throw new Error('格式无效：' + line);
+}
+
+function genClash() {
+  try {
+    const lines = document.getElementById('c-input').value.split(/\r?\n/).map(parseLine).filter(Boolean);
+    if (!lines.length) throw new Error('请至少输入一条有效代理');
+    let p = Number(document.getElementById('c-port').value) || 7898;
+    const relay = document.getElementById('c-relay').value.trim() || 'AI前置中转';
+    const pool = lines.map((item, idx) => {
+      while (RESERVED.has(p)) p++;
+      const localPort = p++;
+      return { name: idx === 0 ? 'Static-ISP' : 'Static-ISP-' + (idx + 1), ...item, localPort };
+    });
+    const code = `// 由 Claude Defender 在线生成 — 导入 Clash Verge Rev 全局扩展脚本\nfunction main(config) {\n  const RELAY_GROUP = ${JSON.stringify(relay)};\n  const ISP_GROUP = "AI-ISP-EXIT";\n  const ISP_POOL = ${JSON.stringify(pool, null, 2)};\n  config["keep-alive-idle"] = 15;\n  config["keep-alive-interval"] = 15;\n  config["tcp-concurrent"] = true;\n  config["global-client-fingerprint"] = "chrome";\n  config.ipv6 = false;\n  config.dns = Object.assign({}, config.dns || {}, { enable: true, ipv6: false, "enhanced-mode": "fake-ip", "respect-rules": true, nameserver: ["https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query"] });\n  config.listeners = [...(config.listeners || []), ...ISP_POOL.map((i) => ({ name: "ai-slot-" + i.localPort, type: "mixed", port: i.localPort, listen: "127.0.0.1", proxy: i.name, udp: true }))];\n  const extra = ["DOMAIN,localhost,DIRECT","IP-CIDR,127.0.0.0/8,DIRECT,no-resolve","IP-CIDR6,::1/128,DIRECT,no-resolve","AND,((NETWORK,UDP),(DST-PORT,443)),REJECT","DOMAIN-SUFFIX,cloudflare-dns.com,"+ISP_GROUP,"DOMAIN-SUFFIX,anthropic.com,"+ISP_GROUP,"DOMAIN-SUFFIX,claude.ai,"+ISP_GROUP,"DOMAIN-SUFFIX,challenges.cloudflare.com,"+ISP_GROUP];\n  config.rules = [...extra, ...(config.rules || []), "IP-CIDR6,::/0,REJECT,no-resolve"];\n  return config;\n}\n// 完整 7 层增强规则（含前置自动故障转移 fallback）请使用 CLI：node scripts/claude-defender.mjs clash --in proxies.txt --out Script.js`;
+    document.getElementById('c-out').textContent = code;
+    document.getElementById('c-map').textContent = '已分配端口：' + pool.map((x, i) => `账号${i === 0 ? 'default' : i + 1}→:${x.localPort}`).join(' | ');
+  } catch (e) {
+    document.getElementById('c-out').textContent = '❌ 解析失败：' + e.message;
+  }
+}
+function copyClash(btn) { copyText(document.getElementById('c-out').textContent, btn); }
+genClash();
+</script>
+</body>
+</html>

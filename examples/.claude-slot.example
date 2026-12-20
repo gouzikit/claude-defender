@@ -1,0 +1,4 @@
+# 将此文件复制为项目根目录的 `.claude-slot`，并在下一行填该仓库绑定的 Claude 账号槽位名（如 default / 2 / work）
+# 以后在此目录及其子目录下运行 `claude-auto` 或 `node claude-defender.mjs run --strict` 时，
+# 会自动命中该槽位及对应的独立静态 ISP 出口，杜绝切错账号。
+2

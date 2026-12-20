@@ -715,6 +715,7 @@ export function discoverClaudeSlots(homeDir = os.homedir()) {
     for (const e of fs.readdirSync(homeDir, { withFileTypes: true })) {
       if (!e.isDirectory() || !e.name.startsWith('.claude-')) continue;
       const slot = e.name.slice(8);
+      if (slot === 'defender') continue;
       if (!/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,39}$/.test(slot)) continue;
       const dir = path.join(homeDir, e.name);
       out.push({ slot, dir, json: path.join(dir, '.claude.json') });
