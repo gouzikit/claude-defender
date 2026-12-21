@@ -16,6 +16,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { execFileSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 
 const SKIP_DIRS = new Set(['defender', 'history-archive', 'mem']);
@@ -156,7 +157,21 @@ export function computeTierAllocation({
   return { desired, winner, decisionReason, warnings, sparePorts };
 }
 
-function writeWithBackup(filePath, content) {
+function hardenPrivateFileAcl(filePath) {
+  if (process.platform === 'win32') {
+    const user = process.env.USERDOMAIN && process.env.USERNAME
+      ? `${process.env.USERDOMAIN}\\${process.env.USERNAME}`
+      : os.userInfo().username;
+    execFileSync('icacls', [filePath, '/inheritance:r', '/grant:r', `${user}:(F)`], {
+      stdio: 'ignore',
+      windowsHide: true,
+    });
+  } else {
+    try { fs.chmodSync(filePath, 0o600); } catch { /* ignore */ }
+  }
+}
+
+function writeWithBackup(filePath, content, { privateAcl = false } = {}) {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
   if (fs.existsSync(filePath)) {
     const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
@@ -164,7 +179,9 @@ function writeWithBackup(filePath, content) {
   }
   const tmp = `${filePath}.tmp-${process.pid}`;
   fs.writeFileSync(tmp, content, 'utf8');
+  if (privateAcl) hardenPrivateFileAcl(tmp);
   fs.renameSync(tmp, filePath);
+  if (privateAcl) hardenPrivateFileAcl(filePath);
 }
 
 function parseCliArgs(argv) {
@@ -261,7 +278,7 @@ function runCli() {
       loopNode.executors.claude.whitelistProxy = `http://127.0.0.1:${opts.whitelistPort}`;
       loopNode.executors.claude.slotProxies = Object.fromEntries(slots.map((s) => [s, `http://127.0.0.1:${plan.desired[s]}`]));
       if (plan.desired.default) loopNode.executors.claude.proxy = `http://127.0.0.1:${plan.desired.default}`;
-      writeWithBackup(loopNodePath, JSON.stringify(loopNode, null, 2) + '\n');
+      writeWithBackup(loopNodePath, JSON.stringify(loopNode, null, 2) + '\n', { privateAcl: true });
       updatedFiles.push(loopNodePath);
     }
     const nextManifest = {
