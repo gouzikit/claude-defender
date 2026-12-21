@@ -501,3 +501,16 @@ node --test scripts/claude-defender.test.mjs
 
 - 本项目仅用于提升个人合法订阅账号的网络稳定性、隐私安全与本地多环境隔离体验，请自觉遵守相关服务条款。
 - 基于 [MIT License](LICENSE) 开源。欢迎提交 Issue / PR，如果对你有用欢迎点一个 ⭐ Star！
+
+---
+
+## 🐾 狗子工具箱 · 生态联动（GouziKit Suite）
+
+如果你喜欢 **零废话、开箱即用、从真实踩坑长出来的 AI 编程工具**，欢迎搭配使用并 Follow 作者主页 👉 **[@gouzikit](https://github.com/gouzikit)**：
+
+| 项目 | 定位 | 联动方式 |
+| :--- | :--- | :--- |
+| 🛡️ **[claude-defender](https://github.com/gouzikit/claude-defender)**（本仓） | Claude / Claude Code 多账号防封底座、远端 IPv6 守卫与一键 Skill | 负责「一号一独立 IP + Fail-Closed 门禁 + 零 DNS/IPv6/遥测泄露」 |
+| 🔄 **[loop（回环）](https://github.com/gouzikit/loop)** | 多账号 AI 编码协同、额度轮换与跨设备调度控制台 | 直接复用 `claude-defender` 分配的独立本地端口，实现多号自动调度与手机端远程操控 |
+
+> ✨ 后续每周持续在 **[@gouzikit](https://github.com/gouzikit)** 迭代 Claude Code / Codex / Agent 实用工具与 Skills —— 点个 **Follow** 不迷路！

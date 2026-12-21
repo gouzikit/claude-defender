@@ -1,0 +1,36 @@
+name: 🐛 Bug Report / 问题反馈
+description: Report a bug, leak check false positive, or installer error
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating System / 操作系统
+      options:
+        - Windows 10/11
+        - macOS (Apple Silicon / Intel)
+        - Linux (Ubuntu / Debian / Arch)
+        - Docker / VM
+    validations:
+      required: true
+  - type: input
+    id: node
+    attributes:
+      label: Node.js Version (`node -v`)
+      placeholder: "e.g. v22.20.0"
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened? / 问题描述与复现步骤
+      description: Please redact any real proxy passwords, OAuth tokens, or personal IPs before submitting!
+      placeholder: "1. Ran `node scripts/claude-defender.mjs ...`\n2. Expected ...\n3. Saw ..."
+    validations:
+      required: true
+  - type: textarea
+    id: audit
+    attributes:
+      label: Sanitized `audit` / error output（脱敏后的输出）
+      render: shell

@@ -146,3 +146,16 @@ Inspired by and learning from awesome community open-source projects:
 ## 📄 License
 
 Released under the [MIT License](LICENSE). If this saves you time or protects your accounts, consider giving it a ⭐ Star!
+
+---
+
+## 🐾 GouziKit Suite（More Tools by [@gouzikit](https://github.com/gouzikit)）
+
+Building practical, zero-bloat open-source infrastructure for AI coding:
+
+| Project | Purpose | How They Work Together |
+| :--- | :--- | :--- |
+| 🛡️ **[claude-defender](https://github.com/gouzikit/claude-defender)** (this repo) | Multi-account isolation, IPv4-only whitelist guard, Fail-Closed gate & Agent Skill | Enforces `1 Account = 1 Clean IP` + zero DNS/WebRTC/IPv6/telemetry leaks |
+| 🔄 **[loop](https://github.com/gouzikit/loop)** | Multi-account AI coding orchestrator, quota rotation & cross-device console | Plugs straight into `claude-defender`'s isolated local ports for hands-free rotation |
+
+> ✨ Follow **[@gouzikit](https://github.com/gouzikit)** for weekly zero-bloat AI coding tools & Agent Skills!

@@ -1,0 +1,19 @@
+name: ✨ Feature Request / 新功能建议
+description: Suggest a new isolation route, OS helper, or Agent Skill workflow
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem does this solve? / 想解决什么场景痛点？
+      placeholder: "Describe your multi-account or isolation workflow..."
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution / 期望的实现方式
+      placeholder: "e.g. Add fish shell support to `shell-init`, or launchd plist for macOS..."
+    validations:
+      required: true
