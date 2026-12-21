@@ -10,11 +10,12 @@ Interactive Wizard · Local / Docker / VM / VPS One-Click Installers · Fail-Clo
 
 <p>
   <a href="https://github.com/gouzikit/claude-defender/stargazers"><img alt="GitHub Stars" src="https://img.shields.io/github/stars/gouzikit/claude-defender?style=flat-square&logo=github&color=E8956B" /></a>
+  <a href="https://github.com/gouzikit/claude-defender/actions/workflows/ci.yml"><img alt="CI Status" src="https://img.shields.io/github/actions/workflow/status/gouzikit/claude-defender/ci.yml?style=flat-square&logo=githubactions&logoColor=white&label=CI" /></a>
+  <a href="https://github.com/gouzikit/claude-defender/releases/latest"><img alt="Latest Release" src="https://img.shields.io/github/v/release/gouzikit/claude-defender?style=flat-square&color=10B981" /></a>
   <a href="LICENSE"><img alt="MIT License" src="https://img.shields.io/badge/License-MIT-10B981?style=flat-square" /></a>
   <img alt="Node.js 18+" src="https://img.shields.io/badge/Node.js-18%2B-339933?style=flat-square&logo=nodedotjs&logoColor=white" />
   <img alt="Zero Dependencies" src="https://img.shields.io/badge/Dependencies-0-0EA5E9?style=flat-square" />
   <img alt="Agent Skill Ready" src="https://img.shields.io/badge/Agent%20Skill-Ready-8B5CF6?style=flat-square" />
-  <img alt="Modes" src="https://img.shields.io/badge/Modes-Local%20%7C%20Docker%20%7C%20VM%20%7C%20VPS-F59E0B?style=flat-square" />
 </p>
 
 <p>
@@ -27,7 +28,12 @@ Interactive Wizard · Local / Docker / VM / VPS One-Click Installers · Fail-Clo
 <p>
   <a href="README.md">简体中文</a> · <b>English</b> ·
   <a href="https://gouzikit.github.io/claude-defender/">🌐 Online Playground</a> ·
+  <a href="https://gouzikit.github.io/">📚 Engineering Blog</a> ·
   <a href="CHANGELOG.md">Changelog</a>
+</p>
+
+<p>
+  <img width="880" alt="Claude Defender Live Terminal Audit Demo" src="assets/demo-terminal.svg" />
 </p>
 
 </div>
