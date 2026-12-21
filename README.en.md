@@ -147,7 +147,7 @@ node --test scripts/claude-defender.test.mjs
 ## 🙏 Acknowledgments
 
 Inspired by and learning from awesome community open-source projects:
-[Claude-Guardian](https://github.com/Claude-Guardian/Claude-Guardian) · [Claude-Cage](https://github.com/Lee-xeo/Claude-Cage) · [GoldCage](https://github.com/jidouqie/goldcage) · [claude-swap](https://github.com/realiti4/claude-swap) · [Claude-Shield](https://github.com/CACEB001/Claude-Shield) · [Loop](https://github.com/gouzikit/loop)
+[Claude-Guardian](https://github.com/Claude-Guardian/Claude-Guardian) · [Claude-Cage](https://github.com/Lee-xeo/Claude-Cage) · [GoldCage](https://github.com/jidouqie/goldcage) · [claude-swap](https://github.com/realiti4/claude-swap) · [Claude-Shield](https://github.com/CACEB001/Claude-Shield) · [Loop](https://github.com/gouzikit/loop) · [LINUX DO Community](https://linux.do)
 
 ## 📄 License
 

@@ -500,6 +500,7 @@ node --test scripts/claude-defender.test.mjs
 - **[claude-swap](https://github.com/realiti4/claude-swap)** & **[cprof](https://github.com/dcotelo/cprof)** — 多账号流畅切换与按项目目录自动绑定槽位思路。
 - **[Claude-Shield](https://github.com/CACEB001/Claude-Shield)** / **[CLAUDE-SHIELD](https://github.com/newtv-ai/CLAUDE-SHIELD)** / **[Claude-anti-ban](https://github.com/Fishason/Claude-anti-ban)** / **[Claudeasy](https://github.com/Pluviobyte/claudeasy)** — 会话防泄露哨兵、可视化体检面板、无 Clash SSH 隧道与 24h 风控观察期实践。
 - **[Loop（回环）](https://github.com/gouzikit/loop)** — 多账号独立端口绑定与防串号工程实践。
+- **[LINUX DO 社区](https://linux.do)** — 真诚开放的技术交流社区，感谢社区与佬友们的思路启发与持续反馈。
 
 ---
 
