@@ -2,6 +2,17 @@
 
 All notable changes to **Claude Defender** are documented in this file.
 
+## [1.2.0] - 2026-12-20
+
+### Added
+- **IPv4-Only Whitelist Guard (`scripts/whitelist-ipv4-guard.mjs`)**: Zero-dependency local HTTP CONNECT + SOCKS5 guard that resolves domains strictly via IPv4 (`Type A`) over upstream DoH (`1.1.1.1` / `8.8.8.8`), blocks raw IPv6 targets, and solves the dual-stack remote SSH IPv6 drift trap (e.g., Linode RIPE `2a01:*` egress).
+- **Tier-Based Whitelist Auto-Allocator (`scripts/sync-tier-whitelist.mjs`)**: Automatically assigns the dedicated whitelist exit (`:7904`) to the highest-tier Claude account (`max_20x > max_5x > enterprise > team > max > pro`) while preserving strict 1-account-1-IP isolation and anti-flapping across Loop & Defender manifests (never reads/logs OAuth tokens).
+- **Hybrid Whitelist + Multi-ISP + High-Speed Guide (`skills/claude-defender/references/hybrid-whitelist-and-speed.md`)**: Full architecture and battle-tested lessons covering dual-branch end-to-end SSH failover (`Direct` ↔ `Airport Relay` with identical exit IP), Mihomo `sniffer.override-destination: false`, `高速冲浪` split routing, `GITHUB-EXIT` protection, and remote desktop `DIRECT` rules.
+
+### Changed
+- **`generateClashScript` (`scripts/claude-defender.mjs`)**: Upgraded with optional double-hop SSH whitelist dual-branch failover, `高速冲浪` + `高速冲浪-自动测速`, `GITHUB-EXIT`, `override-destination: false`, and remote desktop direct rules.
+- **`probeProxy` & `discoverClaudeSlots`**: Added remote IPv6 detection warning (`isIPv6` / `ipv6Warn`) and excluded non-account plugin directories (`history-archive`, `mem`, `defender`) from slot discovery.
+
 ## [1.1.0] - 2026-12-20
 
 ### Added

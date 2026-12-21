@@ -84,9 +84,10 @@ node scripts/claude-defender.mjs audit --ports 7898,7901,7902,7903 --html --open
   - 原生住宅 VPS：`sudo bash install/vps-bootstrap.sh --mode native --enable-ufw`（支持 `--dry-run`）
   - 云主机外挂 ISP：`sudo bash install/vps-bootstrap.sh --mode isp --proxy http://127.0.0.1:7898 --enable-ufw`
   - 无 Clash 极简 SSH 隧道：`node scripts/claude-defender.mjs tunnel --host ubuntu@<vps> --port 7898 --slot default --save-manifest`
-- **防手滑增强（按项目选号 + SessionStart 哨兵 Hook）**：
+- **防手滑增强（按项目选号 + SessionStart 哨兵 Hook + 白名单自动化）**：
   - 在项目根目录放置 `.claude-slot`（内容写账号槽位名如 `2`），`run` / `browser` 不传 `--slot` 时自动命中该目录绑定槽位（配套快捷命令 `claude-auto`）。
   - 为全部 `~/.claude*` 安装 `SessionStart` 防泄露哨兵 Hook：`node scripts/claude-defender.mjs install-hook --apply`（先不加 `--apply` 可预演）。
+  - **高纯净白名单专线 + 多住宅混排**：使用 `scripts/whitelist-ipv4-guard.mjs` 彻底阻断远端双栈 SSH 的 IPv6 漂移（强制经 `:17904` 做海外 DoH Type A 解析，100% 锁定白名单 IPv4），并用 `scripts/sync-tier-whitelist.mjs` 按套餐等级（`max_20x > max_5x > max > pro`）自动将最高套餐主力号分配给白名单端口 `:7904`。详见 [references/hybrid-whitelist-and-speed.md](references/hybrid-whitelist-and-speed.md)。
 
 #### 3.1 分步细粒度执行（路线 A 详细命令）
 
@@ -184,6 +185,7 @@ node scripts/claude-defender.mjs audit --json
 ## 深入参考文档（按需加载）
 
 - **总架构与路线 A（本机多槽位）**：三大路线决策树、拓扑与 PowerShell/Zsh/调度面板集成 → [references/architecture-routes.md](references/architecture-routes.md)
+- **混合架构实战（白名单双跳 SSH + 多住宅 ISP + 高速分流）**：解决远端双栈 IPv6 漂移、Mihomo `sniffer.override-destination` 陷阱、晚高峰双分支自动优选与按套餐自动分配白名单 → [references/hybrid-whitelist-and-speed.md](references/hybrid-whitelist-and-speed.md)
 - **路线 B（轻量化虚拟机 / Cage 模式）**：Hyper-V/UTM/KVM 选型、网卡隔离、克隆重置 `machine-id`/MAC、目录挂载与快照基线 → [references/vm-isolation-guide.md](references/vm-isolation-guide.md)
 - **路线 C（海外独立 VPS / 远端开发机）**：原生住宅 VPS vs 机房 VPS+ISP、Ubuntu/Windows RDP、4G Swap 防 OOM、`tmux`/Tailscale 远控 → [references/vps-remote-guide.md](references/vps-remote-guide.md)
 - **全机 IPv4-Only 与防火墙 Kill-Switch**：三平台关闭公网 IPv6（含回滚）、Windows Firewall / macOS PF / Linux UFW 防直连与取证 → [references/firewall-and-ipv4.md](references/firewall-and-ipv4.md)

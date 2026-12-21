@@ -65,3 +65,11 @@
 ### 5. `harden --browser` 提示跳过 Chrome / Edge
 - **根因**：浏览器在退出前会持续把内存中的 `Local State` 和 `Preferences` 写回磁盘，运行中修改会被覆盖甚至损坏。
 - **解法**：彻底关闭所有浏览器窗口及托盘后台进程后再执行 `node scripts/claude-defender.mjs harden --browser`。
+
+### 6. 本机已禁用 IPv6，但双跳 SSH 专线出口仍变成远端 IPv6（如 `2a01:7e03::`）
+- **根因**：双栈远端 SSH 节点收到域名后会优先解析 AAAA 走 IPv6；且 Mihomo `sniffer.override-destination: true` 会把纯 IPv4 隧道重新改写回域名。
+- **解法**：Clash `sniffer` 改 `override-destination: false`（保留规则匹配不篡改目的地）+ 内部监听 `:17904` + 本地运行 `scripts/whitelist-ipv4-guard.mjs` 监听 `:7904`（严格经 `:17904` 走海外 DoH 只查 A 记录并拦截裸 IPv6）。详见 [hybrid-whitelist-and-speed.md](hybrid-whitelist-and-speed.md)。
+
+### 7. 把多条静态住宅 ISP 串在一条白名单 IP 前面做“叠加净化”
+- **根因（经典反模式）**：服务器只认最终落地 IP，4 个住宅串进 1 个白名单出口等于所有账号退回“多号共一 IP”，且延迟暴增。
+- **解法**：白名单专线与多条静态住宅 ISP 必须**并联独立落地**，用 `scripts/sync-tier-whitelist.mjs` 把白名单端口 `:7904` 分配给最高套餐主力号（如 Max 20x），其余 Pro 号各占独立住宅端口。

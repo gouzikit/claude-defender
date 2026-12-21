@@ -347,6 +347,8 @@ export async function probeProxy(proxyUrl) {
   } catch { /* optional trace */ }
   if (!ip) return { ok: false, label: info.label, latencyMs: Date.now() - t0, error: '无法解析出口 IP（证据不完整）' };
   const regionWarn = RESTRICTED_COUNTRIES.has(country) ? `受限地区 ${country}` : '';
+  const isIPv6 = net.isIP(ip) === 6;
+  const ipv6Warn = isIPv6 ? '远端出口返回了 IPv6，建议启用 scripts/whitelist-ipv4-guard.mjs 锁定白名单 IPv4' : '';
   return {
     ok: true,
     label: info.label,
@@ -358,6 +360,7 @@ export async function probeProxy(proxyUrl) {
     timezone,
     colo,
     latencyMs: Date.now() - t0,
+    ...(isIPv6 && { isIPv6: true, ipv6Warn }),
     ...(regionWarn && { regionWarn }),
   };
 }
@@ -478,7 +481,7 @@ export function allocatePorts(count, startPort = 7898) {
   return ports;
 }
 
-export function generateClashScript(text, { startPort = 7898, relayGroup = 'AI前置中转' } = {}) {
+export function generateClashScript(text, { startPort = 7898, relayGroup = 'AI前置中转', whitelist = null } = {}) {
   const parsed = String(text || '').split(/\r?\n/).map(parseProxyLine).filter(Boolean);
   if (!parsed.length) throw new Error('未解析到有效代理行（每行一条：http://账密@IP:端口、socks5://账密@IP:端口 或 IP:端口:账号:密码）');
   const ports = allocatePorts(parsed.length, startPort);
@@ -487,15 +490,41 @@ export function generateClashScript(text, { startPort = 7898, relayGroup = 'AI�
     ...p,
     localPort: ports[i],
   }));
+  let wlCfg = null;
+  if (whitelist && typeof whitelist === 'object' && whitelist.hop1?.server && whitelist.hop2?.server) {
+    wlCfg = {
+      localPort: Number(whitelist.localPort) || 7904,
+      rawPort: Number(whitelist.rawPort) || 17904,
+      hop1: {
+        server: String(whitelist.hop1.server).trim(),
+        port: Number(whitelist.hop1.port) || 443,
+        username: String(whitelist.hop1.username || 'sgclient').trim(),
+        privateKey: String(whitelist.hop1.privateKey || 'keys/node1.key').trim(),
+        hostKey: whitelist.hop1.hostKey ? (Array.isArray(whitelist.hop1.hostKey) ? whitelist.hop1.hostKey : [String(whitelist.hop1.hostKey)]) : [],
+      },
+      hop2: {
+        server: String(whitelist.hop2.server).trim(),
+        port: Number(whitelist.hop2.port) || 443,
+        username: String(whitelist.hop2.username || 'sgclient').trim(),
+        privateKey: String(whitelist.hop2.privateKey || 'keys/node2.key').trim(),
+        hostKey: whitelist.hop2.hostKey ? (Array.isArray(whitelist.hop2.hostKey) ? whitelist.hop2.hostKey : [String(whitelist.hop2.hostKey)]) : [],
+      },
+    };
+  }
   const script = `// 由 claude-defender 自动生成 — Clash Verge Rev / Mihomo 多账号防封全局扩展脚本
+// 包含：多号独立静态住宅 ISP + 可选双跳 SSH 白名单自动优选 + 高速冲浪分流 + GitHub 固定住宅 + IPv4-Only + 远程桌面直连
 // 导入方法：Clash Verge Rev → 订阅 → 右键「全局扩展脚本」→ 粘贴保存 → 刷新订阅并重启核心
 function main(config) {
   const RELAY_GROUP = ${JSON.stringify(relayGroup)};
   const RELAY_FALLBACK = "AI前置-自动故障转移";
   const ISP_GROUP = "AI-ISP-EXIT";
+  const GITHUB_GROUP = "GITHUB-EXIT";
+  const FAST_GROUP = "高速冲浪";
+  const FAST_AUTO = "高速冲浪-自动测速";
   const ISP_POOL = ${JSON.stringify(pool, null, 2)};
+  const WHITELIST = ${JSON.stringify(wlCfg, null, 2)};
 
-  // 1. 长连接防 ECONNRESET + Chrome TLS 指纹一致 + IPv4 优先
+  // 1. 长连接防 ECONNRESET + Chrome TLS 指纹一致 + 全局 IPv4-Only
   config["keep-alive-idle"] = 15;
   config["keep-alive-interval"] = 15;
   config["tcp-concurrent"] = true;
@@ -503,14 +532,20 @@ function main(config) {
   config.ipv6 = false;
   if (config.tun && typeof config.tun === "object") config.tun.mtu = 1500;
 
-  // 2. 域名嗅探（避免纯 IP 逃逸分流）
+  // 2. 域名嗅探（parse-pure-ip 保留规则匹配，override-destination: false 防止把 IPv4-Only 隧道改写回域名触发远端 IPv6）
   config.sniffer = Object.assign({}, config.sniffer || {}, {
     enable: true,
-    "override-destination": true,
-    sniff: { TLS: { ports: [443, 8443] }, HTTP: { ports: [80, "8080-8880"] } },
+    "force-dns-mapping": true,
+    "parse-pure-ip": true,
+    "override-destination": false,
+    sniff: {
+      TLS: { ports: [443, 8443], "override-destination": false },
+      HTTP: { ports: [80, "8080-8880"], "override-destination": false },
+      QUIC: { ports: [443, 8443], "override-destination": false },
+    },
   });
 
-  // 3. 防中国/香港 DNS 泄露（海外走 1.1.1.1 / 8.8.8.8 DoH，机场域名与国内直连走国内 DoH）
+  // 3. 防中国/香港 DNS 泄露（海外走 1.1.1.1 / 8.8.8.8 DoH，机场域名与国内直连走国内 DoH，关闭 AAAA）
   const prevDns = (config.dns && typeof config.dns === "object") ? config.dns : {};
   const prevPolicy = (prevDns["nameserver-policy"] && typeof prevDns["nameserver-policy"] === "object") ? prevDns["nameserver-policy"] : {};
   config.dns = Object.assign({}, prevDns, {
@@ -531,11 +566,12 @@ function main(config) {
   if (!Array.isArray(config["proxy-groups"])) config["proxy-groups"] = [];
   if (!Array.isArray(config.rules)) config.rules = [];
 
-  const ispNames = new Set(ISP_POOL.map((p) => p.name));
+  const wlNodeNames = ["US-Whitelist-Hop1-Direct", "US-Whitelist-Direct", "US-Whitelist-Hop1-Relay", "US-Whitelist-Relay"];
+  const ispNames = new Set([...ISP_POOL.map((p) => p.name), ...wlNodeNames]);
   const candidates = config.proxies
     .map((p) => p && p.name)
     .filter((n) => n && !ispNames.has(n) && !/剩余|流量|到期|官网|重置|套餐|过期|直连|DIRECT/i.test(n));
-  const preferred = candidates.filter((n) => /美国|US|日本|JP|新加坡|SG|台湾|TW/i.test(n));
+  const preferred = candidates.filter((n) => /美国|US|日本|JP|新加坡|SG|台湾|TW|香港|HK/i.test(n));
   const relayNodes = preferred.length ? preferred : (candidates.length ? candidates : ["DIRECT"]);
 
   // 4. 链式拨号注册多条静态 ISP 节点
@@ -547,29 +583,84 @@ function main(config) {
     config.proxies.push(node);
   }
 
-  // 5. 自动故障转移前置组 + 出口选择组
-  const managedGroups = new Set([ISP_GROUP, RELAY_GROUP, RELAY_FALLBACK]);
+  // 4.5 可选注入双跳 SSH 白名单专线（直连 + 中转双分支同终点，晚高峰端到端自动优选）
+  const wlGroups = [];
+  const managedGroups = new Set([ISP_GROUP, GITHUB_GROUP, FAST_GROUP, FAST_AUTO, RELAY_GROUP, RELAY_FALLBACK]);
+  if (WHITELIST) {
+    const mkSsh = (name, hop, dialer) => {
+      const n = { name, type: "ssh", server: hop.server, port: hop.port, username: hop.username, "private-key": hop.privateKey, "ip-version": "ipv4" };
+      if (Array.isArray(hop.hostKey) && hop.hostKey.length) {
+        n["host-key"] = hop.hostKey;
+        n["host-key-algorithms"] = ["ssh-ed25519"];
+      }
+      if (dialer) n["dialer-proxy"] = dialer;
+      return n;
+    };
+    config.proxies.push(
+      mkSsh("US-Whitelist-Hop1-Direct", WHITELIST.hop1, ""),
+      mkSsh("US-Whitelist-Direct", WHITELIST.hop2, "US-Whitelist-Hop1-Direct"),
+      mkSsh("US-Whitelist-Hop1-Relay", WHITELIST.hop1, "US白名单前置"),
+      mkSsh("US-Whitelist-Relay", WHITELIST.hop2, "US-Whitelist-Hop1-Relay")
+    );
+    ["US-WHITELIST-EXIT", "US白名单-自动优选", "US白名单-最低延迟", "US白名单前置"].forEach((g) => managedGroups.add(g));
+    wlGroups.push(
+      { name: "US-WHITELIST-EXIT", type: "select", proxies: ["US白名单-自动优选", "US白名单-最低延迟", "US-Whitelist-Direct", "US-Whitelist-Relay"] },
+      { name: "US白名单-自动优选", type: "fallback", proxies: ["US-Whitelist-Direct", "US-Whitelist-Relay"], url: "https://cp.cloudflare.com/generate_204", interval: 120, timeout: 3500, lazy: false },
+      { name: "US白名单-最低延迟", type: "url-test", proxies: ["US-Whitelist-Direct", "US-Whitelist-Relay"], url: "https://cp.cloudflare.com/generate_204", interval: 180, timeout: 3500, tolerance: 150, lazy: false },
+      { name: "US白名单前置", type: "select", proxies: [RELAY_FALLBACK, ...relayNodes] }
+    );
+  }
+
+  // 5. 自动故障转移前置组 + 高速冲浪 + GitHub 锁定住宅 + AI 出口选择组
+  const githubPrimary = ISP_POOL[ISP_POOL.length - 1].name;
   config["proxy-groups"] = config["proxy-groups"].filter((g) => g && !managedGroups.has(g.name));
   config["proxy-groups"].unshift(
+    ...wlGroups,
     { name: ISP_GROUP, type: "select", proxies: ISP_POOL.map((p) => p.name) },
+    { name: GITHUB_GROUP, type: "select", proxies: [githubPrimary, ...ISP_POOL.map((p) => p.name).filter((n) => n !== githubPrimary)] },
+    { name: FAST_GROUP, type: "select", proxies: [FAST_AUTO, RELAY_FALLBACK, ...relayNodes] },
+    { name: FAST_AUTO, type: "url-test", proxies: relayNodes, url: "https://cp.cloudflare.com/generate_204", interval: 300, timeout: 3000, tolerance: 50, lazy: false },
     { name: RELAY_GROUP, type: "select", proxies: [RELAY_FALLBACK, ...relayNodes] },
     { name: RELAY_FALLBACK, type: "fallback", proxies: relayNodes, url: "https://cp.cloudflare.com/generate_204", interval: 180, timeout: 3000 }
   );
 
-  // 6. 为每个账号分配独立本机监听端口（1 账号 = 1 本地端口 = 1 静态 ISP）
+  // 6. 为每个账号分配独立本机监听端口（1 账号 = 1 本地端口 = 1 独立出口）
   const managedPorts = new Set(ISP_POOL.map((p) => p.localPort));
+  if (WHITELIST) managedPorts.add(WHITELIST.rawPort);
   const prevListeners = Array.isArray(config.listeners) ? config.listeners : [];
   config.listeners = [
     ...prevListeners.filter((l) => l && !managedPorts.has(l.port)),
     ...ISP_POOL.map((item) => ({ name: "ai-slot-" + item.localPort, type: "mixed", port: item.localPort, listen: "127.0.0.1", proxy: item.name, udp: true })),
+    ...(WHITELIST ? [{ name: "ai-whitelist-raw-" + WHITELIST.rawPort, type: "mixed", port: WHITELIST.rawPort, listen: "127.0.0.1", proxy: "US-WHITELIST-EXIT" }] : []),
   ];
 
-  // 7. 兜底规则：封堵 UDP 443 (QUIC) + 海外 DoH + AI 与风控/人机校验域走静态出口
+  // 7. 兜底规则：回环与远控直连 + 封堵 UDP 443 (QUIC) + 高速冲浪分流 + GitHub 锁定住宅 + 海外 DoH + AI 与风控域走静态出口
   const extraRules = [
     "DOMAIN,localhost,DIRECT",
     "IP-CIDR,127.0.0.0/8,DIRECT,no-resolve",
     "IP-CIDR6,::1/128,DIRECT,no-resolve",
+    "PROCESS-NAME,GameViewer.exe,DIRECT",
+    "PROCESS-NAME,GameViewerService.exe,DIRECT",
+    "PROCESS-NAME,ToDesk.exe,DIRECT",
+    "PROCESS-NAME,ToDesk_Service.exe,DIRECT",
+    "PROCESS-NAME,SunloginClient.exe,DIRECT",
+    "PROCESS-NAME,AnyDesk.exe,DIRECT",
+    "PROCESS-NAME,rustdesk.exe,DIRECT",
     "AND,((NETWORK,UDP),(DST-PORT,443)),REJECT",
+    "DOMAIN-SUFFIX,youtube.com," + FAST_GROUP,
+    "DOMAIN-SUFFIX,youtu.be," + FAST_GROUP,
+    "DOMAIN-SUFFIX,ytimg.com," + FAST_GROUP,
+    "DOMAIN-SUFFIX,googlevideo.com," + FAST_GROUP,
+    "DOMAIN-SUFFIX,npmjs.org," + FAST_GROUP,
+    "DOMAIN-SUFFIX,pypi.org," + FAST_GROUP,
+    "DOMAIN-SUFFIX,pythonhosted.org," + FAST_GROUP,
+    "DOMAIN-SUFFIX,docker.io," + FAST_GROUP,
+    "DOMAIN-SUFFIX,docker.com," + FAST_GROUP,
+    "DOMAIN-SUFFIX,crates.io," + FAST_GROUP,
+    "DOMAIN-SUFFIX,cloudflarestorage.com," + FAST_GROUP,
+    "DOMAIN-SUFFIX,github.com," + GITHUB_GROUP,
+    "DOMAIN-SUFFIX,githubusercontent.com," + GITHUB_GROUP,
+    "DOMAIN-SUFFIX,githubassets.com," + GITHUB_GROUP,
     "DOMAIN-SUFFIX,cloudflare-dns.com," + ISP_GROUP,
     "DOMAIN-SUFFIX,one.one.one.one," + ISP_GROUP,
     "DOMAIN-SUFFIX,dns.google," + ISP_GROUP,
@@ -608,17 +699,26 @@ function main(config) {
   return config;
 }
 `;
-  return {
-    script,
-    mappings: pool.map((p, i) => ({
-      slot: i === 0 ? 'default' : String(i + 1),
-      name: p.name,
-      localUrl: `http://127.0.0.1:${p.localPort}`,
-      type: p.type,
-      host: p.server,
-      port: p.port,
-    })),
-  };
+  const mappings = pool.map((p, i) => ({
+    slot: i === 0 ? 'default' : String(i + 1),
+    name: p.name,
+    localUrl: `http://127.0.0.1:${p.localPort}`,
+    type: p.type,
+    host: p.server,
+    port: p.port,
+  }));
+  if (wlCfg) {
+    mappings.push({
+      slot: 'whitelist',
+      name: 'US-WHITELIST-EXIT',
+      localUrl: `http://127.0.0.1:${wlCfg.localPort}`,
+      rawPort: wlCfg.rawPort,
+      type: 'ssh-double-hop',
+      host: wlCfg.hop2.server,
+      port: wlCfg.hop2.port,
+    });
+  }
+  return { script, mappings };
 }
 
 // ---------------------------------------------------------------- 3. browser profile & launcher
@@ -715,7 +815,7 @@ export function discoverClaudeSlots(homeDir = os.homedir()) {
     for (const e of fs.readdirSync(homeDir, { withFileTypes: true })) {
       if (!e.isDirectory() || !e.name.startsWith('.claude-')) continue;
       const slot = e.name.slice(8);
-      if (slot === 'defender') continue;
+      if (slot === 'defender' || slot === 'history-archive' || slot === 'mem') continue;
       if (!/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,39}$/.test(slot)) continue;
       const dir = path.join(homeDir, e.name);
       out.push({ slot, dir, json: path.join(dir, '.claude.json') });

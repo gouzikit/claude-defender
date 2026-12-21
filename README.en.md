@@ -44,6 +44,7 @@ Interactive Wizard · Local / Docker / VM / VPS One-Click Installers · Fail-Clo
         <li>🤖 <b>Standard Agent Skill</b> (<code>skills/claude-defender/</code>): Works out of the box with <b>Claude Code, Antigravity, Codex, and Cursor</b>. Guides users through read-only auditing, route selection, tiered authorization (Tier 0/1/2), and evidence-gated verification.</li>
         <li>🧙 <b>Interactive Wizard &amp; One-Click Installers</b> (<code>wizard</code> + <code>install/</code>): Ready-to-run setups for <b>Local Multi-Slot (Win/macOS/Linux)</b>, <b>Docker Isolated Cells</b>, <b>Lightweight Linux VMs</b>, and <b>Dedicated Overseas VPS</b> — all supporting <code>--dry-run</code>.</li>
         <li>⚡ <b>Zero-Dependency Node.js CLI</b> (<code>scripts/claude-defender.mjs</code>): Pure Node 18+ stdlib, zero <code>npm install</code>. Includes dark HTML audit dashboard, Fail-Closed proxy gate, Clash Verge / Mihomo generator, per-project <code>.claude-slot</code>, <code>SessionStart</code> sentinel hooks, and zero-Clash SSH SOCKS5 tunneling.</li>
+        <li>🛡️ <b>v1.2 Hybrid Whitelist Suite</b> (<code>whitelist-ipv4-guard.mjs</code> + <code>sync-tier-whitelist.mjs</code>): Dual-branch Direct/Relay end-to-end auto-failover for double-hop SSH whitelist lines, local IPv4-Only DoH guard blocking remote dual-stack IPv6 drift, and tier-based automatic whitelist allocation (<code>Max 20x &gt; Max 5x &gt; Pro</code>) with strict 1-account-1-IP enforcement.</li>
       </ul>
     </td>
   </tr>

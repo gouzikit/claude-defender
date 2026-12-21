@@ -12,6 +12,7 @@ import {
   parseProxyLine,
   allocatePorts,
   generateClashScript,
+  discoverClaudeSlots,
   hardenChromeProfileDir,
   hardenClaudeSettings,
   languageForCountry,
@@ -31,6 +32,11 @@ import {
   DOH_TEMPLATE,
   CLAUDE_PRIVACY_ENV,
 } from './claude-defender.mjs';
+
+import {
+  scoreTier,
+  computeTierAllocation,
+} from './sync-tier-whitelist.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const CLI_PATH = path.join(__dirname, 'claude-defender.mjs');
@@ -388,4 +394,81 @@ test('buildSshTunnelArgs produces safe dynamic SOCKS5 tunnel flags', () => {
   assert.ok(args.includes('2222'));
   assert.ok(args.includes('ExitOnForwardFailure=yes'));
   assert.equal(args.at(-1), 'ubuntu@203.0.113.10');
+});
+
+test('generateClashScript supports dual-branch SSH whitelist failover, high-speed split, and override-destination false', () => {
+  const { script, mappings } = generateClashScript('socks5://u1:p1@198.51.100.10:17301', {
+    startPort: 7898,
+    whitelist: {
+      hop1: { server: '198.51.100.99', port: 443, username: 'sgclient', privateKey: 'keys/node1.key', hostKey: 'ssh-ed25519 AAA1' },
+      hop2: { server: '198.51.100.207', port: 443, username: 'sgclient', privateKey: 'keys/node2.key', hostKey: 'ssh-ed25519 AAA2' },
+      localPort: 7904,
+      rawPort: 17904,
+    },
+  });
+  assert.equal(mappings.length, 2);
+  assert.equal(mappings[1].slot, 'whitelist');
+  assert.equal(mappings[1].rawPort, 17904);
+
+  const sandbox = {};
+  vm.runInNewContext(`${script}\nthis.main = main;`, sandbox);
+  const out = sandbox.main({
+    proxies: [{ name: '美国-高速01', type: 'ss', server: 'example.com', port: 443 }],
+    'proxy-groups': [],
+    rules: ['MATCH,DIRECT'],
+  });
+  assert.equal(out.sniffer['override-destination'], false);
+  assert.ok(out.proxies.some((p) => p.name === 'US-Whitelist-Direct' && p['dialer-proxy'] === 'US-Whitelist-Hop1-Direct'));
+  assert.ok(out.proxies.some((p) => p.name === 'US-Whitelist-Relay' && p['dialer-proxy'] === 'US-Whitelist-Hop1-Relay'));
+  assert.ok(out['proxy-groups'].some((g) => g.name === 'US白名单-自动优选' && g.type === 'fallback'));
+  assert.ok(out['proxy-groups'].some((g) => g.name === '高速冲浪-自动测速' && g.type === 'url-test'));
+  assert.ok(out['proxy-groups'].some((g) => g.name === 'GITHUB-EXIT'));
+  assert.ok(out.listeners.some((l) => l.port === 17904 && l.proxy === 'US-WHITELIST-EXIT'));
+  assert.ok(out.rules.includes('DOMAIN-SUFFIX,youtube.com,高速冲浪'));
+  assert.ok(out.rules.includes('DOMAIN-SUFFIX,github.com,GITHUB-EXIT'));
+});
+
+test('discoverClaudeSlots skips plugin/archive folders (defender, history-archive, mem)', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cd-slots-'));
+  try {
+    for (const d of ['.claude', '.claude-2', '.claude-defender', '.claude-history-archive', '.claude-mem']) {
+      fs.mkdirSync(path.join(tmp, d), { recursive: true });
+    }
+    const slots = discoverClaudeSlots(tmp).map((x) => x.slot).sort();
+    assert.deepEqual(slots, ['2', 'default']);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('sync-tier-whitelist assigns highest Max tier exclusively and prevents flapping', () => {
+  assert.ok(scoreTier('max', 'default_claude_max_20x').score > scoreTier('max', 'default_claude_max_5x').score);
+  assert.ok(scoreTier('max', 'default_claude_max_5x').score > scoreTier('pro', 'default_claude_ai').score);
+
+  const plan = computeTierAllocation({
+    slots: ['default', '2', '3', '4'],
+    tierInfo: {
+      default: scoreTier('pro', 'default_claude_ai'),
+      '2': scoreTier('pro', 'default_claude_ai'),
+      '3': scoreTier('max', 'default_claude_max_20x'),
+      '4': scoreTier('pro', 'default_claude_ai'),
+    },
+    currentPorts: { default: 7898, '2': 7901, '3': 7902, '4': 7903 },
+    whitelistPort: 7904,
+    ispPool: [7898, 7901, 7902, 7903],
+  });
+  assert.equal(plan.winner, '3');
+  assert.deepEqual(plan.desired, { default: 7898, '2': 7901, '3': 7904, '4': 7903 });
+  assert.deepEqual(plan.sparePorts, [7902]);
+
+  // Anti-flapping when credentials are temporarily unreadable
+  const kept = computeTierAllocation({
+    slots: ['default', '3'],
+    tierInfo: { default: scoreTier('pro', ''), '3': scoreTier(null, null) },
+    currentPorts: { default: 7898, '3': 7904 },
+    whitelistPort: 7904,
+    ispPool: [7898, 7901],
+  });
+  assert.equal(kept.winner, '3');
+  assert.equal(kept.desired['3'], 7904);
 });

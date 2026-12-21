@@ -70,6 +70,7 @@
         <li>🤖 <b>Agent Skill 模式</b>（<code>skills/claude-defender/</code>）：原生适配 Antigravity、Claude Code、Codex、Cursor，AI 按「四维评估 → 只读体检 → 路线选型 → 分级实施 → 证据门禁验收」全程带你落地。</li>
         <li>🧙 <b>新手交互向导 + 三大模式一键脚本</b>（<code>wizard</code> + <code>install/</code>）：不会背命令也能一步到位，覆盖 <b>本机多槽位（Win/macOS/Linux）</b>、<b>Docker / 轻量化虚拟机</b>、<b>海外独立 VPS</b>，全部支持 <code>--dry-run</code> 安全预演。</li>
         <li>⚡ <b>零依赖核心 CLI</b>（<code>scripts/claude-defender.mjs</code>）：仅依赖 Node.js 18+ 内置模块，零 <code>npm install</code>，内置体检评分与 HTML 仪表盘、Fail-Closed 门禁、Clash 防泄露脚本生成、<code>SessionStart</code> 哨兵 Hook 与可逆归档清理。</li>
+        <li>🛡️ <b>v1.2 混合白名单增强套件</b>（<code>whitelist-ipv4-guard.mjs</code> + <code>sync-tier-whitelist.mjs</code>）：支持双跳 SSH 白名单直连/机场双分支端到端自动优选、本地 DoH Type A 守卫彻底根治远端双栈 IPv6 漂移、以及按套餐（<code>Max 20x &gt; Max 5x &gt; Pro</code>）自动独占白名单端口（见 <a href="skills/claude-defender/references/hybrid-whitelist-and-speed.md">混合架构实战指南</a>）。</li>
       </ul>
     </td>
   </tr>
