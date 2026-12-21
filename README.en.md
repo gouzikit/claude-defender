@@ -28,7 +28,7 @@ Interactive Wizard · Local / Docker / VM / VPS One-Click Installers · Fail-Clo
 <p>
   <a href="README.md">简体中文</a> · <b>English</b> ·
   <a href="https://gouzikit.github.io/claude-defender/">🌐 Online Playground</a> ·
-  <a href="https://gouzikit.github.io/">📚 Engineering Blog</a> ·
+  <a href="https://github.com/gouzikit/claude-defender/discussions">💬 Discussions</a> ·
   <a href="CHANGELOG.md">Changelog</a>
 </p>
 

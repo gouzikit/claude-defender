@@ -41,7 +41,7 @@
 <p>
   <b>简体中文</b> · <a href="README.en.md">English</a> ·
   <a href="https://gouzikit.github.io/claude-defender/">🌐 在线交互体验台</a> ·
-  <a href="https://gouzikit.github.io/">📚 技术专栏</a> ·
+  <a href="https://github.com/gouzikit/claude-defender/discussions">💬 社区答疑</a> ·
   <a href="CHANGELOG.md">更新日志</a>
 </p>
 
