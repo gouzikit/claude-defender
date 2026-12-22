@@ -2,6 +2,16 @@
 
 All notable changes to **Claude Defender** are documented in this file.
 
+## [1.4.0] - 2026-12-22
+
+### Added
+- **Unified Workspace Sandbox Guard (`scripts/workspace-sandbox-guard.mjs`)**: Zero-dependency Fail-Closed `PreToolUse` hook & policy CLI that confines every Claude Code account slot to its active project workspace (dynamic `cwd` mode or per-slot static `allowlist` mode) plus read-only skill/command/agent/plugin/tool directories. Blocks outside `Read`/`Write`/`Edit`/`Glob`/`Grep`/`Bash` access, `../` and symlink escapes, cross-slot contamination (`.claude-2..N`, `.codex`), sensitive secret/proxy paths (`.credentials.json`, `.claude.json`, `.ssh`, Clash `Script.js`, Loop `node.json`/`node.token`), and self-tampering against `settings.json` or the guard itself. Works uniformly across local Windows/macOS/Linux CLI, local Loop (`VPSCLoop`), and remote Linux VPS (`bwrap`-compatible read-only install under `/usr/local/lib/claude-defender/`).
+- **Workspace Sandbox Field Guide (`skills/claude-defender/references/workspace-sandbox-guide.md`)**: Complete setup, per-slot pinning (`policy set`), VPS `bwrap` compatibility, and live verification guide.
+- **Automated Sandbox Test Coverage (`scripts/claude-defender.test.mjs`)**: Verifies outside read/write blocking, `../` traversal blocking, cross-slot & credential hard-deny, read-only skill loading, Skill/MCP tool allowance, Bash escape blocking, `allowlist` mode enforcement, idempotent hook installation preserving existing hooks, and byte-for-byte skill mirror parity across all 6 scripts.
+
+### Changed
+- **`install/vps-bootstrap.sh`**: Added `--enable-workspace-sandbox` flag to install immutable read-only `workspace-sandbox-guard.mjs` under `/usr/local/lib/claude-defender/` and wire it into all `~/.claude*` slots automatically.
+
 ## [1.3.0] - 2026-12-21
 
 ### Added

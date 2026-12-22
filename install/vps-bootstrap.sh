@@ -26,6 +26,7 @@ AUX_MEM="16G"
 AUX_CPU="500%"
 BLOCK_PROXY_IPS=""
 INSTALL_CLAUDE_CLI="0"
+ENABLE_WORKSPACE_SANDBOX="0"
 DRY_RUN="0"
 
 while [[ $# -gt 0 ]]; do
@@ -42,6 +43,7 @@ while [[ $# -gt 0 ]]; do
     --aux-mem)         AUX_MEM="${2:-16G}"; shift 2 ;;
     --aux-cpu)         AUX_CPU="${2:-500%}"; shift 2 ;;
     --block-proxy-ips) BLOCK_PROXY_IPS="${2:-}"; shift 2 ;;
+    --enable-workspace-sandbox) ENABLE_WORKSPACE_SANDBOX="1"; shift ;;
     --install-claude)  INSTALL_CLAUDE_CLI="1"; shift ;;
     --dry-run)         DRY_RUN="1"; shift ;;
     -h|--help)
@@ -322,6 +324,14 @@ else
     fi
   fi
   sudo -u "$TARGET_USER" node "$CLI_PATH" harden
+  if [[ "$ENABLE_WORKSPACE_SANDBOX" == "1" && -f "${REPO_ROOT}/scripts/workspace-sandbox-guard.mjs" ]]; then
+    mkdir -p /usr/local/lib/claude-defender
+    install -m 0644 "${REPO_ROOT}/scripts/workspace-sandbox-guard.mjs" /usr/local/lib/claude-defender/workspace-sandbox-guard.mjs
+    NODE_BIN="$(command -v node || echo /usr/bin/node)"
+    sudo -u "$TARGET_USER" "$NODE_BIN" /usr/local/lib/claude-defender/workspace-sandbox-guard.mjs install \
+      --apply --node-bin "$NODE_BIN" --script-path /usr/local/lib/claude-defender/workspace-sandbox-guard.mjs
+    ok "已安装只读不可篡改工作区沙箱 Hook（/usr/local/lib/claude-defender/workspace-sandbox-guard.mjs，兼容 bwrap）"
+  fi
   if [[ "$INSTALL_CLAUDE_CLI" == "1" ]]; then
     npm install -g @anthropic-ai/claude-code
   fi

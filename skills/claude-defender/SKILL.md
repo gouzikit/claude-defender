@@ -89,6 +89,7 @@ node scripts/claude-defender.mjs audit --ports 7898,7901,7902,7903 --html --open
 - **防手滑增强（按项目选号 + SessionStart 哨兵 Hook + 白名单自动化）**：
   - 在项目根目录放置 `.claude-slot`（内容写账号槽位名如 `2`），`run` / `browser` 不传 `--slot` 时自动命中该目录绑定槽位（配套快捷命令 `claude-auto`）。
   - 为全部 `~/.claude*` 安装 `SessionStart` 防泄露哨兵 Hook：`node scripts/claude-defender.mjs install-hook --apply`（先不加 `--apply` 可预演）。
+  - **工作区目录沙箱（`PreToolUse` Hook，三端统一）**：用 `node scripts/workspace-sandbox-guard.mjs install --apply` 将每个账号严格锁死在当前项目目录（或 `policy set --slot <名> --mode allowlist --roots <目录>` 指定的专属目录）+ 只读 Skill/工具目录，阻断越界翻看其他文件夹、跨槽位目录（`.claude-2`..`N`/`.codex`）、`.ssh`、Clash `Script.js` 与 `node.json`，兼容本机 CLI、回环 Loop 与 Linux VPS `bwrap`。详见 [references/workspace-sandbox-guide.md](references/workspace-sandbox-guide.md)。
   - **高纯净白名单专线 + 多住宅混排**：使用 `scripts/whitelist-ipv4-guard.mjs` 彻底阻断远端双栈 SSH 的 IPv6 漂移（强制经 `:17904` 做海外 DoH Type A 解析，100% 锁定白名单 IPv4），并用 `scripts/sync-tier-whitelist.mjs` 按套餐等级（`max_20x > max_5x > max > pro`）自动将最高套餐主力号分配给白名单端口 `:7904`。详见 [references/hybrid-whitelist-and-speed.md](references/hybrid-whitelist-and-speed.md)。
 
 #### 3.1 分步细粒度执行（路线 A 详细命令）
@@ -189,6 +190,7 @@ node scripts/claude-defender.mjs audit --json
 - **总架构与路线 A（本机多槽位）**：三大路线决策树、拓扑与 PowerShell/Zsh/调度面板集成 → [references/architecture-routes.md](references/architecture-routes.md)
 - **混合架构实战（白名单双跳 SSH + 多住宅 ISP + 高速分流）**：解决远端双栈 IPv6 漂移、Mihomo `sniffer.override-destination` 陷阱、晚高峰双分支自动优选与按套餐自动分配白名单 → [references/hybrid-whitelist-and-speed.md](references/hybrid-whitelist-and-speed.md)
 - **路线 B（轻量化虚拟机 / Cage 模式）**：Hyper-V/UTM/KVM 选型、网卡隔离、克隆重置 `machine-id`/MAC、目录挂载与快照基线 → [references/vm-isolation-guide.md](references/vm-isolation-guide.md)
+- **工作区目录沙箱指南（本机 CLI · 回环 Loop · VPS 三端统一）**：限制每个 Claude 账号只能在指定项目目录与只读 Skill/工具内操作，阻断跨账号翻目录、敏感凭据读取与 Bash 越界逃逸 → [references/workspace-sandbox-guide.md](references/workspace-sandbox-guide.md)
 - **路线 C（海外独立 VPS / 远端执行机生产实战指南）**：选型与零超售压测、跨机「一号一 IP」、`socks5-http-bridge.mjs` 解决 Claude CLI 协议不兼容、登录/查额度/主控/终端续聊 7 大隐蔽泄露点、原生 `bwrap` + Docker `aux.slice` & `nftables` 共存方案、最小权限反向 SSH 隧道与到期清盘规范 → [references/vps-remote-guide.md](references/vps-remote-guide.md)
 - **全机 IPv4-Only 与防火墙 Kill-Switch**：三平台关闭公网 IPv6（含回滚）、Windows Firewall / macOS PF / Linux UFW 防直连与取证 → [references/firewall-and-ipv4.md](references/firewall-and-ipv4.md)
 - **账号生命周期、订阅与封号恢复**：订阅渠道对比、新号冷启动节奏、申诉要点与废弃槽位痕迹清理 → [references/account-lifecycle-and-recovery.md](references/account-lifecycle-and-recovery.md)

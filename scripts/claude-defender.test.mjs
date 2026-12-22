@@ -52,6 +52,11 @@ import {
   auditNftablesDockerCoexistence,
 } from './vps-exit-audit.mjs';
 
+import {
+  evaluateToolCall,
+  installSandboxHookInSlot,
+} from './workspace-sandbox-guard.mjs';
+
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const CLI_PATH = path.join(__dirname, 'claude-defender.mjs');
 const SKILL_CLI_PATH = path.resolve(__dirname, '../skills/claude-defender/scripts/claude-defender.mjs');
@@ -720,8 +725,88 @@ test('vps-exit-audit detects duplicate normalized proxies, B5/B7 settings traps,
   assert.equal(nftGood.issues.length, 0);
 });
 
+test('workspace-sandbox-guard enforces folder confinement, read-only skills, cross-slot/secret blocking, and Bash escapes', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cd-sandbox-'));
+  try {
+    const fakeHome = path.join(tmp, 'home');
+    const workA = path.join(tmp, 'proj-a');
+    const workB = path.join(tmp, 'proj-b');
+    const ownClaude = path.join(fakeHome, '.claude');
+    const ownSkill = path.join(ownClaude, 'skills', 'demo');
+    const sharedSkill = path.join(fakeHome, '.agents', 'skills', 'claude-defender');
+    const otherClaude = path.join(fakeHome, '.claude-2');
+    const sshDir = path.join(fakeHome, '.ssh');
+
+    for (const d of [workA, workB, ownSkill, sharedSkill, otherClaude, sshDir]) {
+      fs.mkdirSync(d, { recursive: true });
+    }
+    fs.writeFileSync(path.join(workA, 'index.js'), 'console.log(1);\n', 'utf8');
+    fs.writeFileSync(path.join(workB, 'secret.txt'), 'nope\n', 'utf8');
+    fs.writeFileSync(path.join(ownSkill, 'SKILL.md'), '# skill\n', 'utf8');
+    fs.writeFileSync(path.join(sharedSkill, 'SKILL.md'), '# shared\n', 'utf8');
+    fs.writeFileSync(path.join(ownClaude, '.credentials.json'), '{}', 'utf8');
+    fs.writeFileSync(path.join(otherClaude, 'settings.json'), '{}', 'utf8');
+    fs.writeFileSync(path.join(sshDir, 'id_ed25519'), 'key', 'utf8');
+
+    const policyCwd = { version: 1, mode: 'cwd', allowSkillDirs: true, extraReadOnlyRoots: [], slots: {} };
+    const ctx = { env: { CLAUDE_CONFIG_DIR: ownClaude }, homeDir: fakeHome };
+
+    // 1. Inside workspace: Read & Write allowed
+    assert.equal(evaluateToolCall({ tool_name: 'Read', cwd: workA, tool_input: { file_path: path.join(workA, 'index.js') } }, policyCwd, ctx).allow, true);
+    assert.equal(evaluateToolCall({ tool_name: 'Write', cwd: workA, tool_input: { file_path: path.join(workA, 'new.js') } }, policyCwd, ctx).allow, true);
+
+    // 2. Built-in Skill / MCP tools allowed
+    assert.equal(evaluateToolCall({ tool_name: 'Skill', cwd: workA, tool_input: { skill: 'claude-defender' } }, policyCwd, ctx).allow, true);
+    assert.equal(evaluateToolCall({ tool_name: 'mcp__playwright__browser_navigate', cwd: workA, tool_input: {} }, policyCwd, ctx).allow, true);
+
+    // 3. Read-only access to own skills & ~/.agents/skills allowed; Write to skills BLOCKED
+    assert.equal(evaluateToolCall({ tool_name: 'Read', cwd: workA, tool_input: { file_path: path.join(ownSkill, 'SKILL.md') } }, policyCwd, ctx).allow, true);
+    assert.equal(evaluateToolCall({ tool_name: 'Read', cwd: workA, tool_input: { file_path: path.join(sharedSkill, 'SKILL.md') } }, policyCwd, ctx).allow, true);
+    assert.equal(evaluateToolCall({ tool_name: 'Write', cwd: workA, tool_input: { file_path: path.join(sharedSkill, 'SKILL.md') } }, policyCwd, ctx).allow, false);
+
+    // 4. Outside project folder & ../ traversal BLOCKED
+    assert.equal(evaluateToolCall({ tool_name: 'Read', cwd: workA, tool_input: { file_path: path.join(workB, 'secret.txt') } }, policyCwd, ctx).allow, false);
+    assert.equal(evaluateToolCall({ tool_name: 'Read', cwd: workA, tool_input: { file_path: '../proj-b/secret.txt' } }, policyCwd, ctx).allow, false);
+    assert.equal(evaluateToolCall({ tool_name: 'Glob', cwd: workA, tool_input: { path: workB, pattern: '**/*' } }, policyCwd, ctx).allow, false);
+
+    // 5. Cross-slot (.claude-2) & own .credentials.json & .ssh & Clash Script.js BLOCKED
+    assert.equal(evaluateToolCall({ tool_name: 'Read', cwd: workA, tool_input: { file_path: path.join(otherClaude, 'settings.json') } }, policyCwd, ctx).allow, false);
+    assert.equal(evaluateToolCall({ tool_name: 'Read', cwd: workA, tool_input: { file_path: path.join(ownClaude, '.credentials.json') } }, policyCwd, ctx).allow, false);
+    assert.equal(evaluateToolCall({ tool_name: 'Read', cwd: workA, tool_input: { file_path: path.join(sshDir, 'id_ed25519') } }, policyCwd, ctx).allow, false);
+    assert.equal(evaluateToolCall({ tool_name: 'Read', cwd: workA, tool_input: { file_path: path.join(fakeHome, 'AppData', 'Roaming', 'io.github.clash-verge-rev.clash-verge-rev', 'profiles', 'Script.js') } }, policyCwd, ctx).allow, false);
+
+    // 6. Bash escapes BLOCKED; safe in-workspace Bash allowed
+    assert.equal(evaluateToolCall({ tool_name: 'Bash', cwd: workA, tool_input: { command: 'git status && npm test' } }, policyCwd, ctx).allow, true);
+    assert.equal(evaluateToolCall({ tool_name: 'Bash', cwd: workA, tool_input: { command: 'cd ../proj-b && ls' } }, policyCwd, ctx).allow, false);
+    assert.equal(evaluateToolCall({ tool_name: 'Bash', cwd: workA, tool_input: { command: 'cat ~/.ssh/id_ed25519' } }, policyCwd, ctx).allow, false);
+    assert.equal(evaluateToolCall({ tool_name: 'Bash', cwd: workA, tool_input: { command: 'cat ~/.claude-2/settings.json' } }, policyCwd, ctx).allow, false);
+    assert.equal(evaluateToolCall({ tool_name: 'Bash', cwd: workA, tool_input: { command: `cat "${path.join(workB, 'secret.txt')}"` } }, policyCwd, ctx).allow, false);
+
+    // 7. Static allowlist mode pins slot strictly to approved roots
+    const policyPinned = { version: 1, mode: 'allowlist', allowSkillDirs: true, extraReadOnlyRoots: [], slots: { default: { mode: 'allowlist', roots: [workA] } } };
+    assert.equal(evaluateToolCall({ tool_name: 'Read', cwd: workA, tool_input: { file_path: 'index.js' } }, policyPinned, ctx).allow, true);
+    assert.equal(evaluateToolCall({ tool_name: 'Read', cwd: workB, tool_input: { file_path: 'secret.txt' } }, policyPinned, ctx).allow, false);
+
+    // 8. Idempotent hook installation preserves existing PreToolUse hooks
+    fs.writeFileSync(
+      path.join(ownClaude, 'settings.json'),
+      JSON.stringify({ hooks: { PreToolUse: [{ matcher: 'mcp__test', hooks: [{ type: 'command', command: 'echo ok' }] }] } }),
+      'utf8',
+    );
+    const r1 = installSandboxHookInSlot(ownClaude, { nodeBin: '/usr/bin/node', scriptPath: '/usr/local/lib/claude-defender/workspace-sandbox-guard.mjs', apply: true });
+    assert.equal(r1.status, 'installed');
+    const r2 = installSandboxHookInSlot(ownClaude, { nodeBin: '/usr/bin/node', scriptPath: '/usr/local/lib/claude-defender/workspace-sandbox-guard.mjs', apply: true });
+    assert.equal(r2.status, 'unchanged');
+    const saved = JSON.parse(fs.readFileSync(path.join(ownClaude, 'settings.json'), 'utf8'));
+    assert.equal(saved.hooks.PreToolUse.length, 2);
+    assert.equal(saved.hooks.PreToolUse[0].matcher, 'mcp__test');
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
 test('skill mirror scripts stay byte-for-byte identical for all companion tools', () => {
-  for (const name of ['claude-defender.mjs', 'whitelist-ipv4-guard.mjs', 'sync-tier-whitelist.mjs', 'socks5-http-bridge.mjs', 'vps-exit-audit.mjs']) {
+  for (const name of ['claude-defender.mjs', 'whitelist-ipv4-guard.mjs', 'sync-tier-whitelist.mjs', 'socks5-http-bridge.mjs', 'vps-exit-audit.mjs', 'workspace-sandbox-guard.mjs']) {
     const a = fs.readFileSync(path.join(__dirname, name), 'utf8');
     const b = fs.readFileSync(path.resolve(__dirname, '../skills/claude-defender/scripts', name), 'utf8');
     assert.equal(a, b, `Mirror mismatch for ${name}`);
