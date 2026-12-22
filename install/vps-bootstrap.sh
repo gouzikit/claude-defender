@@ -1,12 +1,15 @@
 #!/usr/bin/env bash
-# Claude Defender — 路线 C（海外独立 Ubuntu/Debian VPS 远端开发机）小白一键装配脚本
-# 支持两种出口模式：
+# Claude Defender — 路线 C（海外独立 Ubuntu/Debian VPS 远端执行机/开发机）生产级一键装配脚本
+# 支持两种出口模式 + 可选 Docker 辅助服务安全共存（方案 C：账号走宿主机/bwrap + 住宅代理，辅助重活走 Docker）：
 #   --mode native                     原生双 ISP / 静态住宅 VPS（直出即干净 IP）
-#   --mode isp --proxy <url>          常规云主机 + 外挂静态住宅 ISP（走 Fail-Closed 隔离端口）
+#   --mode isp --proxy <url>          常规云主机 + 外挂静态住宅 ISP（支持 http:// 与 socks5h:// 桥接）
 #
-# 用法：
-#   sudo bash install/vps-bootstrap.sh --mode native --enable-ufw
-#   sudo bash install/vps-bootstrap.sh --mode isp --proxy http://127.0.0.1:7898 --enable-ufw
+# 用法示例：
+#   sudo bash install/vps-bootstrap.sh --mode native --enable-ufw --harden-ssh
+#   sudo bash install/vps-bootstrap.sh --mode isp --proxy http://127.0.0.1:7898 --tz America/New_York --enable-ufw
+#   sudo bash install/vps-bootstrap.sh --mode isp --proxy socks5h://user:pass@198.51.100.10:17301 \
+#     --swap-gb 8 --force-swap --harden-ssh --docker-coexist --aux-mem 16G --aux-cpu 500% \
+#     --block-proxy-ips 198.51.100.10,198.51.100.11
 #   sudo bash install/vps-bootstrap.sh --dry-run
 set -euo pipefail
 
@@ -14,23 +17,35 @@ MODE="native"
 PROXY_URL=""
 TARGET_TZ=""
 SWAP_GB="4"
+FORCE_SWAP="0"
 SSH_PORT="22"
 ENABLE_UFW="0"
+HARDEN_SSH="0"
+DOCKER_COEXIST="0"
+AUX_MEM="16G"
+AUX_CPU="500%"
+BLOCK_PROXY_IPS=""
 INSTALL_CLAUDE_CLI="0"
 DRY_RUN="0"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --mode)           MODE="${2:-native}"; shift 2 ;;
-    --proxy)          PROXY_URL="${2:-}"; shift 2 ;;
-    --tz)             TARGET_TZ="${2:-}"; shift 2 ;;
-    --swap-gb)        SWAP_GB="${2:-4}"; shift 2 ;;
-    --ssh-port)       SSH_PORT="${2:-22}"; shift 2 ;;
-    --enable-ufw)     ENABLE_UFW="1"; shift ;;
-    --install-claude) INSTALL_CLAUDE_CLI="1"; shift ;;
-    --dry-run)        DRY_RUN="1"; shift ;;
+    --mode)            MODE="${2:-native}"; shift 2 ;;
+    --proxy)           PROXY_URL="${2:-}"; shift 2 ;;
+    --tz)              TARGET_TZ="${2:-}"; shift 2 ;;
+    --swap-gb)         SWAP_GB="${2:-4}"; shift 2 ;;
+    --force-swap)      FORCE_SWAP="1"; shift ;;
+    --ssh-port)        SSH_PORT="${2:-22}"; shift 2 ;;
+    --enable-ufw)      ENABLE_UFW="1"; shift ;;
+    --harden-ssh)      HARDEN_SSH="1"; shift ;;
+    --docker-coexist)  DOCKER_COEXIST="1"; shift ;;
+    --aux-mem)         AUX_MEM="${2:-16G}"; shift 2 ;;
+    --aux-cpu)         AUX_CPU="${2:-500%}"; shift 2 ;;
+    --block-proxy-ips) BLOCK_PROXY_IPS="${2:-}"; shift 2 ;;
+    --install-claude)  INSTALL_CLAUDE_CLI="1"; shift ;;
+    --dry-run)         DRY_RUN="1"; shift ;;
     -h|--help)
-      sed -n '2,10p' "$0"
+      sed -n '2,14p' "$0"
       exit 0
       ;;
     *) echo "[vps-bootstrap] 未知参数：$1" >&2; exit 1 ;;
@@ -42,15 +57,22 @@ if [[ "$MODE" != "native" && "$MODE" != "isp" ]]; then
   exit 1
 fi
 if [[ "$MODE" == "isp" && -z "$PROXY_URL" ]]; then
-  echo "[vps-bootstrap] --mode isp 必须同时指定 --proxy <url>（例 http://127.0.0.1:7898）" >&2
+  echo "[vps-bootstrap] --mode isp 必须同时指定 --proxy <url>（例 http://127.0.0.1:7898 或 socks5h://user:pass@ip:port）" >&2
   exit 1
 fi
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 CLI_PATH="${REPO_ROOT}/scripts/claude-defender.mjs"
+BRIDGE_PATH="${REPO_ROOT}/scripts/socks5-http-bridge.mjs"
+VPS_AUDIT_PATH="${REPO_ROOT}/scripts/vps-exit-audit.mjs"
 TARGET_USER="${SUDO_USER:-${USER:-$(id -un)}}"
 TARGET_HOME="$(eval echo "~${TARGET_USER}")"
+
+MASKED_PROXY=""
+if [[ -n "$PROXY_URL" ]]; then
+  MASKED_PROXY="$(printf '%s' "$PROXY_URL" | sed -E 's#(://)[^/@]+@#\1***@#')"
+fi
 
 run_cmd() {
   if [[ "$DRY_RUN" == "1" ]]; then
@@ -65,10 +87,11 @@ ok()   { printf "  [OK] %s\n" "$1"; }
 warn() { printf "  [!]  %s\n" "$1"; }
 
 echo "============================================================"
-echo "  Claude Defender · 路线 C（海外独立 VPS 远端开发机一键装配）"
+echo "  Claude Defender · 路线 C（海外独立 VPS 生产级一键装配）"
 echo "============================================================"
 echo "  出口模式: ${MODE}  |  目标用户: ${TARGET_USER}  |  SSH端口: ${SSH_PORT}"
-[[ -n "$PROXY_URL" ]] && echo "  外挂代理: ${PROXY_URL}"
+[[ -n "$MASKED_PROXY" ]] && echo "  外挂代理: ${MASKED_PROXY}"
+[[ "$DOCKER_COEXIST" == "1" ]] && echo "  Docker 共存: 启用（aux.slice 总闸 ${AUX_MEM} / ${AUX_CPU} + 独立 nftables 表）"
 [[ "$DRY_RUN" == "1" ]] && warn "当前处于 --dry-run 预演模式，不会改动系统。"
 
 if [[ "$DRY_RUN" != "1" && "${EUID:-$(id -u)}" -ne 0 ]]; then
@@ -77,12 +100,14 @@ if [[ "$DRY_RUN" != "1" && "${EUID:-$(id -u)}" -ne 0 ]]; then
 fi
 
 # 1. 实测当前出口 IP 质量与自动识别出口时区
-step "1/7 实测 VPS 出口 IP 质量与地区"
+step "1/9 实测 VPS 出口 IP 质量与地区"
 DETECTED_TZ=""
 if command -v curl >/dev/null 2>&1; then
   CURL_EXTRA=()
-  [[ "$MODE" == "isp" && -n "$PROXY_URL" ]] && CURL_EXTRA=(-x "$PROXY_URL")
-  IP_JSON="$(curl -4 -fsS --max-time 8 "${CURL_EXTRA[@]}" https://ipinfo.io/json 2>/dev/null || true)"
+  if [[ "$MODE" == "isp" && -n "$PROXY_URL" ]]; then
+    CURL_EXTRA=(-x "$PROXY_URL")
+  fi
+  IP_JSON="$(curl -4 -fsS --max-time 10 "${CURL_EXTRA[@]}" https://ipinfo.io/json 2>/dev/null || true)"
   if [[ -n "$IP_JSON" ]]; then
     IP_ADDR="$(printf '%s' "$IP_JSON" | sed -n 's/.*"ip"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n1)"
     IP_CC="$(printf '%s' "$IP_JSON" | sed -n 's/.*"country"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n1)"
@@ -94,12 +119,12 @@ if command -v curl >/dev/null 2>&1; then
   fi
 fi
 
-# 2. 低配防 OOM 失联：自动检查内存并补充 Swap
-step "2/7 检查内存并配置防 OOM 失联 Swap（目标 ${SWAP_GB}GB）"
+# 2. 防 OOM 失联 Swap + 文件描述符上限（支持 10+ 并发与无头浏览器）
+step "2/9 检查内存并配置防 OOM Swap（目标 ${SWAP_GB}GB）与文件描述符上限"
 MEM_MB="$(awk '/MemTotal/ {printf "%d", $2/1024}' /proc/meminfo 2>/dev/null || echo 4096)"
 SWAP_MB="$(awk '/SwapTotal/ {printf "%d", $2/1024}' /proc/meminfo 2>/dev/null || echo 0)"
 echo "  当前物理内存: ${MEM_MB}MB  |  已有 Swap: ${SWAP_MB}MB"
-if (( MEM_MB < 4096 && SWAP_MB < 1024 )) && [[ ! -f /swapfile ]]; then
+if (( (MEM_MB < 4096 || FORCE_SWAP == 1) && SWAP_MB < 1024 )) && [[ ! -f /swapfile ]]; then
   if [[ "$DRY_RUN" == "1" ]]; then
     echo "  [DRY-RUN] 创建 ${SWAP_GB}G /swapfile 并写入 /etc/fstab"
   else
@@ -108,17 +133,30 @@ if (( MEM_MB < 4096 && SWAP_MB < 1024 )) && [[ ! -f /swapfile ]]; then
     mkswap /swapfile >/dev/null
     swapon /swapfile
     grep -q '^/swapfile ' /etc/fstab || echo '/swapfile none swap sw 0 0' >> /etc/fstab
-    ok "已启用 ${SWAP_GB}GB /swapfile（防 Claude Code + 构建触发 OOM 导致 SSH 失联）"
+    ok "已启用 ${SWAP_GB}GB /swapfile（防高并发构建/无头浏览器触发 OOM 导致 SSH 失联）"
   fi
 else
-  ok "内存或 Swap 已充足，跳过创建"
+  ok "内存或 Swap 已满足要求，跳过创建（32G 机型如需强制 8G Swap 可传 --swap-gb 8 --force-swap）"
+fi
+
+LIMITS_FILE="/etc/security/limits.d/99-claude-defender.conf"
+if [[ "$DRY_RUN" == "1" ]]; then
+  echo "  [DRY-RUN] 写入 ${LIMITS_FILE}（nofile 65535）"
+else
+  cat > "$LIMITS_FILE" <<'EOF'
+* soft nofile 65535
+* hard nofile 65535
+root soft nofile 65535
+root hard nofile 65535
+EOF
+  ok "已调大文件描述符上限至 65535（${LIMITS_FILE}）"
 fi
 
 # 3. 安装基础工具与 Node.js 20+
-step "3/7 安装基础研发套件与 Node.js 20+"
+step "3/9 安装基础研发套件与 Node.js 20+"
 if command -v apt-get >/dev/null 2>&1; then
   run_cmd apt-get update -y
-  run_cmd apt-get install -y curl git ca-certificates tmux ufw locales
+  run_cmd apt-get install -y curl git ca-certificates tmux ufw locales nftables
   if ! command -v node >/dev/null 2>&1 || (( $(node -v | sed 's/^v//' | cut -d. -f1) < 18 )); then
     if [[ "$DRY_RUN" == "1" ]]; then
       echo "  [DRY-RUN] 安装 NodeSource Node.js 20.x"
@@ -127,28 +165,68 @@ if command -v apt-get >/dev/null 2>&1; then
       apt-get install -y nodejs
     fi
   fi
-  ok "Node.js / tmux / git / ufw 就绪"
+  ok "Node.js / tmux / git / ufw / nftables 就绪"
 else
   warn "非 Debian/Ubuntu 系统，请手动确保已安装 node>=18, git, curl, tmux。"
 fi
 
-# 4. 禁用公网 IPv6 + 对齐出口时区
-step "4/7 启用 IPv4-Only（禁用公网 IPv6）并对齐时区"
+# 4. 禁用公网 IPv6 + 对齐出口时区（绝不留在 Etc/UTC）
+step "4/9 启用 IPv4-Only（禁用 IPv6）并对齐出口时区"
 SYSCTL_FILE="/etc/sysctl.d/99-claude-defender-ipv4.conf"
 if [[ "$DRY_RUN" == "1" ]]; then
-  echo "  [DRY-RUN] 写入 ${SYSCTL_FILE} 并执行 sysctl --system"
+  echo "  [DRY-RUN] 写入 ${SYSCTL_FILE}（all/default/lo.disable_ipv6=1）并执行 sysctl --system"
 else
-  printf "net.ipv6.conf.all.disable_ipv6 = 1\nnet.ipv6.conf.default.disable_ipv6 = 1\n" > "$SYSCTL_FILE"
+  cat > "$SYSCTL_FILE" <<'EOF'
+net.ipv6.conf.all.disable_ipv6 = 1
+net.ipv6.conf.default.disable_ipv6 = 1
+net.ipv6.conf.lo.disable_ipv6 = 1
+EOF
   sysctl --system >/dev/null
 fi
 FINAL_TZ="${TARGET_TZ:-${DETECTED_TZ:-America/New_York}}"
 if command -v timedatectl >/dev/null 2>&1; then
   run_cmd timedatectl set-timezone "$FINAL_TZ"
 fi
-ok "已禁用 IPv6 并将时区对齐为 ${FINAL_TZ}"
+ok "已禁用 IPv6 并将时区对齐为 ${FINAL_TZ}（即便机房在美西，也应与美东住宅出口保持一致）"
 
-# 5. 安全 UFW 入站防火墙（先放行当前 SSH 端口，绝不断连！）
-step "5/7 配置 VPS 安全入站防火墙"
+# 5. 安全 SSH 加固（先确认已有非空 authorized_keys 才禁密码，防止锁死！）
+step "5/9 SSH 密钥安全加固（仅在确认已有公钥后关闭密码登录）"
+if [[ "$HARDEN_SSH" == "1" ]]; then
+  AUTH_KEYS_OK="0"
+  for kf in "/root/.ssh/authorized_keys" "${TARGET_HOME}/.ssh/authorized_keys"; do
+    if [[ -s "$kf" ]]; then
+      AUTH_KEYS_OK="1"
+      break
+    fi
+  done
+  if [[ "$DRY_RUN" == "1" ]]; then
+    echo "  [DRY-RUN] 核验 authorized_keys 非空后写入 /etc/ssh/sshd_config.d/00-claude-defender-ssh.conf（PasswordAuthentication no, PermitRootLogin prohibit-password）并重载 sshd"
+  elif [[ "$AUTH_KEYS_OK" != "1" ]]; then
+    warn "未检测到非空 authorized_keys，出于防锁死保护已跳过关闭密码登录！请先导入 SSH 公钥后再加 --harden-ssh。"
+  else
+    mkdir -p /etc/ssh/sshd_config.d
+    cat > /etc/ssh/sshd_config.d/00-claude-defender-ssh.conf <<'EOF'
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PermitRootLogin prohibit-password
+PubkeyAuthentication yes
+ClientAliveInterval 30
+ClientAliveCountMax 3
+EOF
+    if sshd -t; then
+      systemctl reload ssh 2>/dev/null || systemctl reload sshd 2>/dev/null || true
+      ok "已关闭密码登录并强制仅公钥认证（sshd -t 校验通过）"
+    else
+      rm -f /etc/ssh/sshd_config.d/00-claude-defender-ssh.conf
+      warn "sshd -t 校验失败，已自动回滚 SSH 加固配置"
+    fi
+  fi
+else
+  warn "未传 --harden-ssh，跳过 SSH 密码登录关闭（确认私钥能登录后建议加 --harden-ssh）。"
+fi
+
+# 6. 安全 UFW 入站防火墙（先放行当前 SSH 端口，绝不断连！）
+step "6/9 配置 VPS 安全入站防火墙"
 if [[ "$ENABLE_UFW" == "1" ]]; then
   run_cmd ufw default deny incoming
   run_cmd ufw default allow outgoing
@@ -159,14 +237,89 @@ else
   warn "未传 --enable-ufw，暂未修改 UFW（如需一键锁紧入站，请加 --enable-ufw --ssh-port ${SSH_PORT}）。"
 fi
 
-# 6. 配置 Claude Defender 槽位、防遥测与可选 Claude Code CLI
-step "6/7 配置防遥测、快捷命令与 Claude Code CLI"
+# 7. 可选：Docker 辅助服务共存加固（方案 C：aux.slice 资源总闸 + 独立 nftables 表防串号）
+step "7/9 Docker 辅助服务安全共存配置（方案 C）"
+if [[ "$DOCKER_COEXIST" == "1" ]]; then
+  if [[ "$DRY_RUN" == "1" ]]; then
+    echo "  [DRY-RUN] 写入 /etc/systemd/system/aux.slice（MemoryMax=${AUX_MEM}, CPUQuota=${AUX_CPU}）"
+    echo "  [DRY-RUN] 写入 /etc/docker/daemon.json（ipv6:false, log-driver:local, cgroup-parent:aux.slice）"
+    echo "  [DRY-RUN] 生成独立表 /etc/nftables.d/claude-defender-docker.nft（不含 flush ruleset，forward 链拦截内网/元数据/发信/IPv6/静态住宅代理 IP）"
+  else
+    cat > /etc/systemd/system/aux.slice <<EOF
+[Unit]
+Description=Resource-capped slice for auxiliary Docker workloads (FFmpeg / headless browsers)
+Before=slices.target
+
+[Slice]
+MemoryMax=${AUX_MEM}
+CPUQuota=${AUX_CPU}
+EOF
+    systemctl daemon-reload 2>/dev/null || true
+
+    mkdir -p /etc/docker
+    node -e '
+      const fs = require("fs");
+      const p = "/etc/docker/daemon.json";
+      let cur = {};
+      if (fs.existsSync(p)) {
+        try { cur = JSON.parse(fs.readFileSync(p, "utf8")); } catch { cur = {}; }
+      }
+      cur.ipv6 = false;
+      cur["log-driver"] = cur["log-driver"] || "local";
+      cur["cgroup-parent"] = "aux.slice";
+      fs.writeFileSync(p, JSON.stringify(cur, null, 2) + "\n", "utf8");
+    '
+
+    mkdir -p /etc/nftables.d
+    BLOCK_RULES=""
+    if [[ -n "$BLOCK_PROXY_IPS" ]]; then
+      IFS=',' read -ra IPS <<< "$BLOCK_PROXY_IPS"
+      for ip in "${IPS[@]}"; do
+        ip="$(echo "$ip" | xargs)"
+        [[ -n "$ip" ]] && BLOCK_RULES="${BLOCK_RULES}    ip daddr ${ip} reject comment \"block-docker-to-claude-isp\"\n"
+      done
+    fi
+
+    cat > /etc/nftables.d/claude-defender-docker.nft <<EOF
+# Claude Defender Docker-safe nftables table
+# IMPORTANT: Never put global \`flush ruleset\` here (it wipes Docker NAT/FORWARD rules).
+# Apply with: nft -f /etc/nftables.d/claude-defender-docker.nft  (never \`systemctl stop nftables\`)
+table inet claude_defender_aux {}
+flush table inet claude_defender_aux
+
+table inet claude_defender_aux {
+  chain docker_egress_guard {
+    type filter hook forward priority -10; policy accept;
+    iifname { "docker0", "br-*" } ct state established,related accept
+    # Drop all IPv6 from Docker bridges
+    iifname { "docker0", "br-*" } meta nfproto ipv6 drop
+    # Block cloud metadata & private RFC1918 networks from Docker containers
+    iifname { "docker0", "br-*" } ip daddr { 169.254.0.0/16, 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10 } drop
+    # Block mail ports
+    iifname { "docker0", "br-*" } tcp dport { 25, 465, 587 } drop
+$(printf '%b' "$BLOCK_RULES")  }
+}
+EOF
+    nft -f /etc/nftables.d/claude-defender-docker.nft 2>/dev/null || warn "nftables 规则已生成至 /etc/nftables.d/claude-defender-docker.nft，请确认内核支持 nft 后手动加载"
+    ok "Docker 共存防护已落地：aux.slice (${AUX_MEM} / ${AUX_CPU}) + daemon.json (ipv6:false) + 独立 nftables forward 护栏"
+  fi
+else
+  warn "未传 --docker-coexist，跳过 Docker 共存加固（若将来在本机跑 FFmpeg/无头浏览器容器，强烈建议启用）。"
+fi
+
+# 8. 配置 Claude Defender 槽位、防遥测与可选 Claude Code CLI
+step "8/9 配置防遥测、代理桥接提示与可选 Claude Code CLI"
 if [[ "$DRY_RUN" == "1" ]]; then
-  echo "  [DRY-RUN] harden + (可选) slots set + shell-init --apply"
+  echo "  [DRY-RUN] harden + (可选) slots set / socks5-http-bridge 提示 + shell-init --apply"
 else
   if [[ "$MODE" == "isp" && -n "$PROXY_URL" ]]; then
-    sudo -u "$TARGET_USER" node "$CLI_PATH" slots set --slot default --proxy "$PROXY_URL" --tz "$FINAL_TZ"
-    sudo -u "$TARGET_USER" node "$CLI_PATH" shell-init --shell bash --apply
+    if [[ "$PROXY_URL" == socks5://* || "$PROXY_URL" == socks5h://* ]]; then
+      warn "检测到 SOCKS5/SOCKS5H 上游：Claude Code CLI (Node/undici) 直吃 socks5:// 可能报 UnsupportedProtocol！"
+      warn "请使用内置零依赖桥接器：DEFENDER_UPSTREAM_PROXY='<url>' node ${BRIDGE_PATH} --exec -- claude"
+    else
+      sudo -u "$TARGET_USER" node "$CLI_PATH" slots set --slot default --proxy "$PROXY_URL" --tz "$FINAL_TZ"
+      sudo -u "$TARGET_USER" node "$CLI_PATH" shell-init --shell bash --apply
+    fi
   fi
   sudo -u "$TARGET_USER" node "$CLI_PATH" harden
   if [[ "$INSTALL_CLAUDE_CLI" == "1" ]]; then
@@ -174,10 +327,13 @@ else
   fi
 fi
 
-# 7. 运行体检并输出本地 ~/.ssh/config 保活片段
-step "7/7 运行 VPS 体检并生成本地 SSH 保活配置"
+# 9. 运行 VPS 专项防封体检并输出本地 ~/.ssh/config 保活片段
+step "9/9 运行 VPS 防封体检并生成本地 SSH 保活配置"
 if [[ "$DRY_RUN" != "1" ]]; then
   sudo -u "$TARGET_USER" node "$CLI_PATH" audit || true
+  if [[ -f "$VPS_AUDIT_PATH" ]]; then
+    sudo -u "$TARGET_USER" node "$VPS_AUDIT_PATH" || true
+  fi
 fi
 
 echo ""
@@ -189,8 +345,12 @@ Host claude-vps
   HostName <你的VPS公网IP或Tailscale地址>
   User ${TARGET_USER}
   Port ${SSH_PORT}
+  IdentityFile ~/.ssh/<该机专属私钥>
+  IdentitiesOnly yes
   ServerAliveInterval 30
-  ServerAliveCountMax 4
+  ServerAliveCountMax 3
 EOF
 echo ""
-echo "👉 登录后建议运行：tmux new -s claude  （断网重连后执行 tmux attach -t claude 即可续跑）"
+echo "👉 记住防封铁律：在验证真实住宅出口 IP 与断代理 Fail-Closed 通过前，严禁在 VPS 上登录 Claude / Codex！"
+echo "👉 SOCKS5H / 账密住宅代理安全启动示例："
+echo "   node scripts/socks5-http-bridge.mjs --upstream-file ~/.claude-defender/slot-default.proxy --exec -- claude"

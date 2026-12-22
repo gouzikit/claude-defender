@@ -80,9 +80,11 @@ node scripts/claude-defender.mjs audit --ports 7898,7901,7902,7903 --html --open
   - 完整 VM 初始化：`sudo bash install/vm-bootstrap.sh --proxy http://<宿主机网关>:7898 --tz America/New_York --enable-killswitch`（支持 `--dry-run`）
   - 克隆 VM 防撞重置：`sudo bash install/vm-reset-identity.sh --hostname dev-slot-2`
   - Docker 轻量多开：`bash install/docker/docker-launch.sh --slot 2 --proxy http://host.docker.internal:7901`（Windows 用 `install\docker\docker-launch.ps1`）
-- **路线 C（海外独立 VPS 一键装配 / 无 Clash SSH 隧道）**：
-  - 原生住宅 VPS：`sudo bash install/vps-bootstrap.sh --mode native --enable-ufw`（支持 `--dry-run`）
-  - 云主机外挂 ISP：`sudo bash install/vps-bootstrap.sh --mode isp --proxy http://127.0.0.1:7898 --enable-ufw`
+- **路线 C（海外独立 VPS 一键装配 / SOCKS5H 桥接 / VPS 专项审计 / 无 Clash 隧道）**：
+  - 原生住宅 VPS：`sudo bash install/vps-bootstrap.sh --mode native --enable-ufw --harden-ssh`（支持 `--dry-run`）
+  - 云主机外挂住宅 ISP + Docker 辅助共存：`sudo bash install/vps-bootstrap.sh --mode isp --proxy socks5h://user:pass@<ip>:<port> --tz America/New_York --swap-gb 8 --force-swap --enable-ufw --harden-ssh --docker-coexist --block-proxy-ips <ip1,ip2>`
+  - SOCKS5/SOCKS5H 本地回环 HTTP 桥接（根治 Claude CLI 报 `UnsupportedProtocol`、零密码进 env、远端 DNS 解析、Fail-Closed）：`node scripts/socks5-http-bridge.mjs --upstream-file ~/.claude-defender/slot-default.proxy --exec -- claude login`
+  - 远端 VPS 防封 + Docker 挂载防泄露 + `settings.json` 覆盖检测 + 多槽位出口实测 + 到期清盘体检：`node scripts/vps-exit-audit.mjs --proxies "socks5h://...,http://..."`（退租前加 `--retire-check`）
   - 无 Clash 极简 SSH 隧道：`node scripts/claude-defender.mjs tunnel --host ubuntu@<vps> --port 7898 --slot default --save-manifest`
 - **防手滑增强（按项目选号 + SessionStart 哨兵 Hook + 白名单自动化）**：
   - 在项目根目录放置 `.claude-slot`（内容写账号槽位名如 `2`），`run` / `browser` 不传 `--slot` 时自动命中该目录绑定槽位（配套快捷命令 `claude-auto`）。
@@ -187,7 +189,7 @@ node scripts/claude-defender.mjs audit --json
 - **总架构与路线 A（本机多槽位）**：三大路线决策树、拓扑与 PowerShell/Zsh/调度面板集成 → [references/architecture-routes.md](references/architecture-routes.md)
 - **混合架构实战（白名单双跳 SSH + 多住宅 ISP + 高速分流）**：解决远端双栈 IPv6 漂移、Mihomo `sniffer.override-destination` 陷阱、晚高峰双分支自动优选与按套餐自动分配白名单 → [references/hybrid-whitelist-and-speed.md](references/hybrid-whitelist-and-speed.md)
 - **路线 B（轻量化虚拟机 / Cage 模式）**：Hyper-V/UTM/KVM 选型、网卡隔离、克隆重置 `machine-id`/MAC、目录挂载与快照基线 → [references/vm-isolation-guide.md](references/vm-isolation-guide.md)
-- **路线 C（海外独立 VPS / 远端开发机）**：原生住宅 VPS vs 机房 VPS+ISP、Ubuntu/Windows RDP、4G Swap 防 OOM、`tmux`/Tailscale 远控 → [references/vps-remote-guide.md](references/vps-remote-guide.md)
+- **路线 C（海外独立 VPS / 远端执行机生产实战指南）**：选型与零超售压测、跨机「一号一 IP」、`socks5-http-bridge.mjs` 解决 Claude CLI 协议不兼容、登录/查额度/主控/终端续聊 7 大隐蔽泄露点、原生 `bwrap` + Docker `aux.slice` & `nftables` 共存方案、最小权限反向 SSH 隧道与到期清盘规范 → [references/vps-remote-guide.md](references/vps-remote-guide.md)
 - **全机 IPv4-Only 与防火墙 Kill-Switch**：三平台关闭公网 IPv6（含回滚）、Windows Firewall / macOS PF / Linux UFW 防直连与取证 → [references/firewall-and-ipv4.md](references/firewall-and-ipv4.md)
 - **账号生命周期、订阅与封号恢复**：订阅渠道对比、新号冷启动节奏、申诉要点与废弃槽位痕迹清理 → [references/account-lifecycle-and-recovery.md](references/account-lifecycle-and-recovery.md)
 - **防封红线与高频排障表**：`Couldn't verify your browser`、`ECONNRESET`、中国/香港 DNS 泄露、Chrome 多开复用进程陷阱 → [references/redlines-and-checklist.md](references/redlines-and-checklist.md)

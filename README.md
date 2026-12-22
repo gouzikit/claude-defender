@@ -77,6 +77,7 @@
         <li>🧙 <b>新手交互向导 + 三大模式一键脚本</b>（<code>wizard</code> + <code>install/</code>）：不会背命令也能一步到位，覆盖 <b>本机多槽位（Win/macOS/Linux）</b>、<b>Docker / 轻量化虚拟机</b>、<b>海外独立 VPS</b>，全部支持 <code>--dry-run</code> 安全预演。</li>
         <li>⚡ <b>零依赖核心 CLI</b>（<code>scripts/claude-defender.mjs</code>）：仅依赖 Node.js 18+ 内置模块，零 <code>npm install</code>，内置体检评分与 HTML 仪表盘、Fail-Closed 门禁、Clash 防泄露脚本生成、<code>SessionStart</code> 哨兵 Hook 与可逆归档清理。</li>
         <li>🛡️ <b>v1.2 混合白名单增强套件</b>（<code>whitelist-ipv4-guard.mjs</code> + <code>sync-tier-whitelist.mjs</code>）：支持双跳 SSH 白名单直连/机场双分支端到端自动优选、本地 DoH Type A 守卫彻底根治远端双栈 IPv6 漂移、以及按套餐（<code>Max 20x &gt; Max 5x &gt; Pro</code>）自动独占白名单端口（见 <a href="skills/claude-defender/references/hybrid-whitelist-and-speed.md">混合架构实战指南</a>）。</li>
+        <li>🚀 <b>v1.3 海外 VPS 生产级防封套件</b>（<code>socks5-http-bridge.mjs</code> + <code>vps-exit-audit.mjs</code> + 升级版 <code>vps-bootstrap.sh</code>）：零依赖本地 HTTP 桥接器彻底解决 <code>socks5://</code> 在 Claude CLI 报 <code>UnsupportedProtocol</code> 与账密暴露、远端 DNS 解析零泄露、Docker 辅助共存（<code>aux.slice</code> 资源总闸 + 独立 <code>nftables</code> 表拦截容器访问静态住宅 IP + 挂载审计），以及覆盖登录/查额度/到期清盘的完整实战手册（见 <a href="skills/claude-defender/references/vps-remote-guide.md">VPS 远端防封实战指南</a>）。</li>
       </ul>
     </td>
   </tr>
@@ -237,19 +238,34 @@ sudo bash install/vm-reset-identity.sh --hostname dev-slot-2
 
 ```bash
 # 情况 1：原生双 ISP / 静态住宅 VPS（直出即干净 IP）
-sudo bash install/vps-bootstrap.sh --mode native --enable-ufw --install-claude
+sudo bash install/vps-bootstrap.sh --mode native --enable-ufw --harden-ssh --install-claude
 
-# 情况 2：常规云主机（AWS/DO/Hetzner 等）+ 外挂静态住宅 ISP
-sudo bash install/vps-bootstrap.sh --mode isp --proxy http://127.0.0.1:7898 --enable-ufw --install-claude
+# 情况 2：高配机房 VPS + 外挂静态住宅 ISP + Docker 辅助共存（方案 C：账号走原生隔离，FFmpeg/无头浏览器走 Docker）
+sudo bash install/vps-bootstrap.sh \
+  --mode isp --proxy "socks5h://user:pass@198.51.100.10:17301" \
+  --tz America/New_York --swap-gb 8 --force-swap \
+  --enable-ufw --harden-ssh \
+  --docker-coexist --aux-mem 16G --aux-cpu 500% \
+  --block-proxy-ips 198.51.100.10,198.51.100.11
+
+# 情况 3：用零依赖本地桥接安全运行 SOCKS5H/账密住宅代理（兼容 Claude CLI / 登录 / 查额度，零密码进 env）
+node scripts/socks5-http-bridge.mjs --upstream-file ~/.claude-defender/slot-default.proxy --exec -- claude login
+
+# 情况 4：登号前必跑 VPS 防封 + Docker 挂载防泄露 + 多槽位出口实测（退租前加 --retire-check 清盘）
+node scripts/vps-exit-audit.mjs --proxies "socks5h://u1:p1@198.51.100.10:17301,http://u2:p2@198.51.100.11:26872"
 ```
 
-脚本会自动帮你搞定小白最容易踩的 6 个坑：
-1. 🔍 实测 VPS 出口 IP 质量与所在时区（自动对齐 `timedatectl`）。
-2. 💾 物理内存 `< 4GB` 时自动补建 **4GB Swap**，彻底防止 Claude Code + 项目构建触发 OOM 导致 SSH 失联。
-3. 🚫 写入 `sysctl` 禁用公网 IPv6（附一键回滚命令）。
-4. 🧱 自动安装 Node.js 20+、`tmux`、`git`、可选 `@anthropic-ai/claude-code`。
-5. 🔒 安全启用 UFW 入站拦截（先放行当前 SSH 端口，绝不断连）。
-6. 🔑 输出可直接粘贴到本机 `~/.ssh/config` 的心跳保活配置，配合 **VS Code Remote-SSH + `tmux`** 断网续跑。
+脚本与配套工具会自动帮你堵死 VPS 远端实战最容易踩的 8 个坑：
+1. 🔍 实测 VPS 出口 IP 质量与所在时区（无论机房在美西还是美东，自动对齐出口住宅时区，绝不留 `UTC`）。
+2. 💾 自动补建 **4–8GB Swap** 与调大 `nofile=65535`，防止 10+ 并发构建/无头浏览器触发 OOM 导致 SSH 失联。
+3. 🚫 写入 `sysctl` 全局禁用 IPv6（`all/default/lo`），杜绝远端双栈漂移。
+4. 🌉 内置 `socks5-http-bridge.mjs` 桥接器：把 `socks5h://` / `http://` 账密代理转为 `127.0.0.1:<端口>` 本地 HTTP 代理，彻底治好 Claude CLI 报 `UnsupportedProtocol`、零 DNS 泄露、断代理直接 502（Fail-Closed）。
+5. 🐳 支持 **Docker 辅助共存（方案 C）**：配置 `aux.slice` 资源总闸 + `daemon.json` 写死 `"ipv6": false` + 独立 `nftables` 表（无 `flush ruleset` 冲突，`forward` 链从内核层阻断容器访问静态住宅 IP）+ 自动扫运行中容器挂载防 `.claude`/`.codex` 泄露。
+6. 🔒 安全 SSH 加固（核验公钥非空 + `sshd -t` 后才禁密码登录）与 UFW 入站拦截（先放行 SSH 端口，绝不断连）。
+7. 🧹 内置 `vps-exit-audit.mjs`：检测 `settings.json` 残留代理覆盖与损坏 JSON、跨槽位重复出口与退租前凭据清盘（`--retire-check`）。
+8. 🔑 输出可直接粘贴到本机 `~/.ssh/config` 的专属密钥 + 心跳保活配置，配合 **VS Code Remote-SSH + `tmux`** 断网续跑。
+
+📖 完整选型、压测、7 大隐蔽泄露审计与 Docker/nftables 共存实战见 [vps-remote-guide.md](skills/claude-defender/references/vps-remote-guide.md)。
 
 #### 2. 极简彩蛋：只有海外 VPS、不想装 Clash？一键 SSH 隧道模式
 
@@ -461,6 +477,10 @@ claude-defender/
 │   └── vps-bootstrap.sh                      # 路线 C · 海外独立 VPS 一键装配
 ├── scripts/
 │   ├── claude-defender.mjs                   # 跨平台核心 CLI（零依赖，Node 18+）
+│   ├── whitelist-ipv4-guard.mjs              # 远端双栈 SSH 客户端侧 IPv4-Only DoH 守卫
+│   ├── sync-tier-whitelist.mjs               # 按套餐自动独占白名单出口同步器
+│   ├── socks5-http-bridge.mjs                # 零依赖 SOCKS5H/HTTP 账密本地回环 Fail-Closed 桥接器
+│   ├── vps-exit-audit.mjs                    # VPS 基线 / Docker 共存 / settings.json / 多槽位出口与清盘审计器
 │   └── claude-defender.test.mjs              # 内置 node:test 自动化测试套件
 ├── skills/
 │   └── claude-defender/

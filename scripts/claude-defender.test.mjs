@@ -38,6 +38,20 @@ import {
   computeTierAllocation,
 } from './sync-tier-whitelist.mjs';
 
+import {
+  validateUpstreamTarget,
+  parseUpstreamUrl,
+  createSocks5HttpBridge,
+} from './socks5-http-bridge.mjs';
+
+import {
+  normalizeProxyKey,
+  detectDuplicateSlotProxies,
+  auditClaudeSlotSettings,
+  auditDockerInspectMounts,
+  auditNftablesDockerCoexistence,
+} from './vps-exit-audit.mjs';
+
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const CLI_PATH = path.join(__dirname, 'claude-defender.mjs');
 const SKILL_CLI_PATH = path.resolve(__dirname, '../skills/claude-defender/scripts/claude-defender.mjs');
@@ -471,4 +485,245 @@ test('sync-tier-whitelist assigns highest Max tier exclusively and prevents flap
   });
   assert.equal(kept.winner, '3');
   assert.equal(kept.desired['3'], 7904);
+});
+
+test('socks5-http-bridge validates targets strictly (blocks IPv6, private/non-canonical IPv4, mail ports)', () => {
+  assert.deepEqual(validateUpstreamTarget('api.anthropic.com:443'), { host: 'api.anthropic.com', port: 443 });
+  assert.deepEqual(validateUpstreamTarget('1.1.1.1:443'), { host: '1.1.1.1', port: 443 });
+
+  assert.throws(() => validateUpstreamTarget('[2606:4700::1]:443'), /IPv6/);
+  assert.throws(() => validateUpstreamTarget('127.0.0.1:443'), /Private|reserved/);
+  assert.throws(() => validateUpstreamTarget('169.254.169.254:80'), /Private|reserved/);
+  assert.throws(() => validateUpstreamTarget('10.0.0.1:443'), /Private|reserved/);
+  assert.throws(() => validateUpstreamTarget('127.1:443'), /Disallowed/);
+  assert.throws(() => validateUpstreamTarget('2130706433:443'), /Disallowed/);
+  assert.throws(() => validateUpstreamTarget('0x7f.1:443'), /Disallowed/);
+  assert.throws(() => validateUpstreamTarget('foo.local:443'), /Disallowed/);
+  assert.throws(() => validateUpstreamTarget('smtp.example.com:25'), /Mail port/);
+  assert.throws(() => validateUpstreamTarget('smtp.example.com:587'), /Mail port/);
+  assert.equal(parseUpstreamUrl('socks5h://u%401:p%3A1@198.51.100.10:17301').username, 'u@1');
+});
+
+test('socks5-http-bridge tunnels over authenticated SOCKS5H (ATYP=0x03) and HTTP CONNECT, and fails closed', async () => {
+  const httpMod = await import('node:http');
+
+  // 1. Mock echo target server
+  const echo = net.createServer((s) => s.on('data', (d) => s.write(Buffer.concat([Buffer.from('ECHO:'), d]))));
+  await new Promise((r) => echo.listen(0, '127.0.0.1', r));
+  const echoPort = echo.address().port;
+
+  // 2. Mock SOCKS5 server requiring RFC 1929 user/pass ("alice"/"s3cr3t") and asserting ATYP=0x03 domain name
+  let observedSocksDomain = '';
+  let observedSocksAuth = '';
+  const mockSocks = net.createServer((c) => {
+    let stage = 'greeting';
+    let buf = Buffer.alloc(0);
+    c.on('data', (chunk) => {
+      buf = Buffer.concat([buf, chunk]);
+      if (stage === 'greeting' && buf.length >= 2) {
+        const n = buf[1];
+        if (buf.length < 2 + n) return;
+        buf = buf.subarray(2 + n);
+        stage = 'auth';
+        c.write(Buffer.from([0x05, 0x02])); // select user/pass
+      }
+      if (stage === 'auth' && buf.length >= 2) {
+        const ulen = buf[1];
+        if (buf.length < 3 + ulen) return;
+        const plen = buf[2 + ulen];
+        if (buf.length < 3 + ulen + plen) return;
+        const user = buf.subarray(2, 2 + ulen).toString('utf8');
+        const pass = buf.subarray(3 + ulen, 3 + ulen + plen).toString('utf8');
+        buf = buf.subarray(3 + ulen + plen);
+        observedSocksAuth = `${user}:${pass}`;
+        if (user === 'alice' && pass === 's3cr3t') {
+          stage = 'connect';
+          c.write(Buffer.from([0x01, 0x00]));
+        } else {
+          c.end(Buffer.from([0x01, 0x01]));
+          return;
+        }
+      }
+      if (stage === 'connect' && buf.length >= 5) {
+        const atyp = buf[3];
+        if (atyp !== 0x03) {
+          c.end(Buffer.from([0x05, 0x08, 0x00, 0x01, 0, 0, 0, 0, 0, 0]));
+          return;
+        }
+        const dlen = buf[4];
+        if (buf.length < 7 + dlen) return;
+        observedSocksDomain = buf.subarray(5, 5 + dlen).toString('utf8');
+        buf = buf.subarray(7 + dlen);
+        stage = 'piped';
+        const up = net.createConnection({ host: '127.0.0.1', port: echoPort }, () => {
+          c.write(Buffer.from([0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0]));
+          if (buf.length) up.write(buf);
+          c.pipe(up).pipe(c);
+        });
+        c.once('close', () => up.destroy());
+        up.once('close', () => c.destroy());
+      }
+    });
+  });
+  await new Promise((r) => mockSocks.listen(0, '127.0.0.1', r));
+  const socksPort = mockSocks.address().port;
+
+  // 3. Mock HTTP CONNECT proxy requiring Proxy-Authorization
+  let observedHttpAuth = '';
+  const mockHttp = httpMod.createServer((_req, res) => { res.writeHead(405); res.end(); });
+  mockHttp.on('connect', (req, client, head) => {
+    observedHttpAuth = String(req.headers['proxy-authorization'] || '');
+    if (observedHttpAuth !== `Basic ${Buffer.from('bob:pass123').toString('base64')}`) {
+      client.end('HTTP/1.1 407 Proxy Authentication Required\r\n\r\n');
+      return;
+    }
+    const up = net.createConnection({ host: '127.0.0.1', port: echoPort }, () => {
+      client.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+      if (head.length) up.write(head);
+      client.pipe(up).pipe(client);
+    });
+    client.once('close', () => up.destroy());
+    up.once('close', () => client.destroy());
+  });
+  await new Promise((r) => mockHttp.listen(0, '127.0.0.1', r));
+  const httpUpPort = mockHttp.address().port;
+
+  const socksBridge = createSocks5HttpBridge(`socks5h://alice:s3cr3t@127.0.0.1:${socksPort}`);
+  const httpBridge = createSocks5HttpBridge(`http://bob:pass123@127.0.0.1:${httpUpPort}`);
+  const badBridge = createSocks5HttpBridge(`socks5h://alice:wrong@127.0.0.1:${socksPort}`);
+  const b1 = await socksBridge.listen(0, '127.0.0.1');
+  const b2 = await httpBridge.listen(0, '127.0.0.1');
+  const b3 = await badBridge.listen(0, '127.0.0.1');
+
+  const doConnect = (bridgePort, authority, payload = 'hi') => new Promise((resolve, reject) => {
+    const req = httpMod.request({ host: '127.0.0.1', port: bridgePort, method: 'CONNECT', path: authority });
+    req.once('error', reject);
+    req.once('connect', (res, sock) => {
+      if (res.statusCode !== 200) {
+        sock.destroy();
+        return resolve({ statusCode: res.statusCode, body: '' });
+      }
+      sock.once('data', (chunk) => {
+        sock.destroy();
+        resolve({ statusCode: res.statusCode, body: chunk.toString('utf8') });
+      });
+      sock.write(payload);
+    });
+    req.end();
+  });
+
+  try {
+    // SOCKS5H happy path (domain passed via ATYP=0x03, zero local DNS)
+    const r1 = await doConnect(b1.port, `api.anthropic.com:${echoPort}`, 'ping-socks');
+    assert.equal(r1.statusCode, 200);
+    assert.equal(r1.body, 'ECHO:ping-socks');
+    assert.equal(observedSocksAuth, 'alice:s3cr3t');
+    assert.equal(observedSocksDomain, 'api.anthropic.com');
+
+    // HTTP CONNECT happy path
+    const r2 = await doConnect(b2.port, `api.anthropic.com:${echoPort}`, 'ping-http');
+    assert.equal(r2.statusCode, 200);
+    assert.equal(r2.body, 'ECHO:ping-http');
+    assert.ok(observedHttpAuth.startsWith('Basic '));
+
+    // Fail-Closed on bad credentials -> 502 (never direct)
+    const r3 = await doConnect(b3.port, `api.anthropic.com:${echoPort}`, 'nope');
+    assert.equal(r3.statusCode, 502);
+
+    // Blocked IPv6 literal -> 403
+    const r4 = await doConnect(b1.port, '[2606:4700::1]:443', 'nope');
+    assert.equal(r4.statusCode, 403);
+
+    // Non-CONNECT plain HTTP -> 405
+    const plainStatus = await new Promise((resolve, reject) => {
+      const req = httpMod.request({ host: '127.0.0.1', port: b1.port, method: 'GET', path: 'http://example.com/' }, (res) => {
+        res.resume();
+        resolve(res.statusCode);
+      });
+      req.once('error', reject);
+      req.end();
+    });
+    assert.equal(plainStatus, 405);
+  } finally {
+    await socksBridge.close();
+    await httpBridge.close();
+    await badBridge.close();
+    await new Promise((r) => mockSocks.close(r));
+    await new Promise((r) => mockHttp.close(r));
+    await new Promise((r) => echo.close(r));
+  }
+});
+
+test('vps-exit-audit detects duplicate normalized proxies, B5/B7 settings traps, Docker mount leaks, and nftables conflicts', () => {
+  // B9 normalization: localhost vs 127.0.0.1, trailing slash, socks5 vs socks5h
+  assert.equal(normalizeProxyKey('http://localhost:7898/'), 'http://127.0.0.1:7898');
+  assert.equal(normalizeProxyKey('socks5://u:p@198.51.100.10:17301/'), 'socks5h://198.51.100.10:17301');
+
+  const dups = detectDuplicateSlotProxies({
+    'claude/default': 'http://127.0.0.1:7898',
+    'claude/2': 'http://localhost:7898/',
+    'codex/default': 'http://u:p@198.51.100.11:26872',
+  });
+  assert.equal(dups.length, 1);
+  assert.deepEqual(dups[0].slots, ['claude/default', 'claude/2']);
+
+  // B5 proxy override & B7 broken JSON / BOM detection
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cd-vps-audit-'));
+  try {
+    const slotBad = path.join(tmp, '.claude-bad');
+    fs.mkdirSync(slotBad, { recursive: true });
+    fs.writeFileSync(path.join(slotBad, 'settings.json'), '\uFEFF{ broken json', 'utf8');
+    const repBad = auditClaudeSlotSettings(slotBad);
+    assert.equal(repBad.validJson, false);
+    assert.equal(repBad.hasBom, true);
+    assert.ok(repBad.issues.some((i) => i.code === 'SETTINGS_INVALID_JSON'));
+
+    const slotOverride = path.join(tmp, '.claude-b5');
+    fs.mkdirSync(slotOverride, { recursive: true });
+    fs.writeFileSync(
+      path.join(slotOverride, 'settings.json'),
+      JSON.stringify({
+        env: {
+          HTTPS_PROXY: 'http://user:pass@198.51.100.99:8080',
+          DISABLE_TELEMETRY: '1',
+          DISABLE_ERROR_REPORTING: '1',
+          DISABLE_BUG_COMMAND: '1',
+        },
+      }),
+      'utf8',
+    );
+    const repB5 = auditClaudeSlotSettings(slotOverride);
+    assert.equal(repB5.validJson, true);
+    assert.equal(repB5.proxyOverrides.length, 1);
+    assert.equal(repB5.proxyOverrides[0].masked, 'http://198.51.100.99:8080');
+    assert.ok(repB5.issues.some((i) => i.code === 'SETTINGS_PROXY_OVERRIDE'));
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+
+  // Docker container mount leak check
+  const leaks = auditDockerInspectMounts([
+    { Name: '/ffmpeg-worker', Mounts: [{ Source: '/srv/videos', Destination: '/work' }] },
+    { Name: '/leaky-bot', Mounts: [{ Source: '/home/worker/.claude-2', Destination: '/root/.claude' }] },
+    { Name: '/leaky-codex', Mounts: [{ Source: '/root/.codex', Destination: '/data/.codex' }] },
+  ]);
+  assert.equal(leaks.length, 2);
+  assert.deepEqual(leaks.map((l) => l.container).sort(), ['leaky-bot', 'leaky-codex']);
+
+  // nftables flush ruleset + Docker coexistence check
+  const nftBad = auditNftablesDockerCoexistence('flush ruleset\ntable inet filter {}\n', { dockerInstalled: true });
+  assert.equal(nftBad.hasFlushRuleset, true);
+  assert.ok(nftBad.issues.some((i) => i.code === 'NFTABLES_FLUSH_RULESET_WITH_DOCKER'));
+
+  const nftGood = auditNftablesDockerCoexistence('table inet claude_defender_aux {}\nflush table inet claude_defender_aux\n', { dockerInstalled: true });
+  assert.equal(nftGood.hasFlushRuleset, false);
+  assert.equal(nftGood.issues.length, 0);
+});
+
+test('skill mirror scripts stay byte-for-byte identical for all companion tools', () => {
+  for (const name of ['claude-defender.mjs', 'whitelist-ipv4-guard.mjs', 'sync-tier-whitelist.mjs', 'socks5-http-bridge.mjs', 'vps-exit-audit.mjs']) {
+    const a = fs.readFileSync(path.join(__dirname, name), 'utf8');
+    const b = fs.readFileSync(path.resolve(__dirname, '../skills/claude-defender/scripts', name), 'utf8');
+    assert.equal(a, b, `Mirror mismatch for ${name}`);
+  }
 });

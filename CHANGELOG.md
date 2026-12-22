@@ -2,6 +2,17 @@
 
 All notable changes to **Claude Defender** are documented in this file.
 
+## [1.3.0] - 2026-12-21
+
+### Added
+- **Zero-Dependency SOCKS5H / HTTP Local Fail-Closed Bridge (`scripts/socks5-http-bridge.mjs`)**: Converts upstream `http://`, `socks5://`, and `socks5h://` authenticated residential proxies into a clean loopback HTTP `CONNECT` proxy (`127.0.0.1:<port>` or ephemeral `--exec -- <cmd>` wrapper). Fixes Claude Code CLI / Node.js `undici` `UnsupportedProtocol` errors on `socks5://`, resolves DNS strictly remotely at the residential proxy (zero VPS DNS leak), keeps credentials out of child env vars, blocks IPv6 / private / metadata / non-canonical IPs and mail ports (`25/465/587`), injects Claude privacy env vars, and fails closed (`502`) without direct fallback.
+- **Remote VPS & Multi-Slot Anti-Ban Auditor (`scripts/vps-exit-audit.mjs`)**: Audits Linux VPS host baselines (IPv6 sysctl, non-UTC timezone, Swap, `sshd` PasswordAuth), Docker coexistence (`daemon.json` `ipv6: false`, live container mount scan flagging `.claude*`/`.codex*`/`/home/worker` leaks, `worker` not in `docker` group, `nftables.conf` global `flush ruleset` conflict), `settings.json` proxy-override & corrupted/BOM JSON detection, normalized cross-slot duplicate proxy detection (`localhost` vs `127.0.0.1` + trailing slashes), live multi-slot residential IPv4 exit verification, and `--retire-check` pre-expiry credential wipe checklists.
+- **Production VPS Anti-Ban Field Guide (`skills/claude-defender/references/vps-remote-guide.md`)**: Comprehensive playbook absorbing real-world multi-account execution node lessons: dedicated vCPU & zero-steal stress testing, cross-coast latency vs exit-timezone alignment, cross-machine 1-account-1-IP discipline, 7 hidden non-execution leak vectors (OAuth login, quota/status checks, config parse errors, `settings.json` overrides, terminal-resume commands, open Chrome reuse), Option C (`bwrap` for accounts + Docker `aux.slice` for auxiliary FFmpeg/Playwright workloads with Docker-safe `nftables`), least-privilege `ssh -R` reverse tunnels, and pre-expiry VPS wipe procedures.
+
+### Changed
+- **Upgraded `install/vps-bootstrap.sh`**: Added `--force-swap`, `nofile 65535` limits, lockout-safe `--harden-ssh` (verifies non-empty `authorized_keys` + `sshd -t` before disabling password auth), `--docker-coexist` (`aux.slice` cgroup cap, `/etc/docker/daemon.json` `"ipv6": false`, Docker-safe independent `nftables` table with `--block-proxy-ips` forward guard), and `socks5h://` bridge integration.
+- **Expanded Automated Test Suite (`scripts/claude-defender.test.mjs`)**: Added end-to-end unit tests with live mock authenticated SOCKS5 & HTTP upstream proxies, Fail-Closed `502` / `403` / `405` verification, `vps-exit-audit` checks, and byte-for-byte mirror parity verification for all scripts in `skills/claude-defender/scripts/`.
+
 ## [1.2.0] - 2026-12-20
 
 ### Added
