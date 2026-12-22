@@ -29,6 +29,7 @@ import {
   buildSshTunnelArgs,
   testTcp,
   runGate,
+  checkIsolatedBrowserExitGuard,
   DOH_TEMPLATE,
   CLAUDE_PRIVACY_ENV,
 } from './claude-defender.mjs';
@@ -419,8 +420,8 @@ test('generateClashScript supports dual-branch SSH whitelist failover, high-spee
   const { script, mappings } = generateClashScript('socks5://u1:p1@198.51.100.10:17301', {
     startPort: 7898,
     whitelist: {
-      hop1: { server: '198.51.100.99', port: 443, username: 'sgclient', privateKey: 'keys/node1.key', hostKey: 'ssh-ed25519 AAA1' },
-      hop2: { server: '198.51.100.207', port: 443, username: 'sgclient', privateKey: 'keys/node2.key', hostKey: 'ssh-ed25519 AAA2' },
+      hop1: { server: '198.51.100.11', port: 443, username: 'sshuser', privateKey: 'keys/node1.key', hostKey: 'ssh-ed25519 AAA1' },
+      hop2: { server: '198.51.100.22', port: 443, username: 'sshuser', privateKey: 'keys/node2.key', hostKey: 'ssh-ed25519 AAA2' },
       localPort: 7904,
       rawPort: 17904,
     },
@@ -800,6 +801,51 @@ test('workspace-sandbox-guard enforces folder confinement, read-only skills, cro
     const saved = JSON.parse(fs.readFileSync(path.join(ownClaude, 'settings.json'), 'utf8'));
     assert.equal(saved.hooks.PreToolUse.length, 2);
     assert.equal(saved.hooks.PreToolUse[0].matcher, 'mcp__test');
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('v1.4.1 audit hardening: sanitized proxy errors, BOM/corrupted settings protection, whitelist port reservation, and open-browser exit guard', () => {
+  // B11: invalid proxy line error MUST NOT echo credentials
+  assert.throws(
+    () => parseProxyLine('http://secretUser:SuperSecretPass@198.51.100.10:99999', 2),
+    (err) => err.message.includes('第 2 行') && !err.message.includes('SuperSecretPass') && !err.message.includes('secretUser'),
+  );
+  // https:// proxy sets tls: true
+  assert.equal(parseProxyLine('https://u:p@198.51.100.10:443').tls, true);
+  // allocatePorts skips whitelist ports when passed
+  assert.deepEqual(allocatePorts(5, 7898, [7904, 17904]), [7898, 7901, 7902, 7903, 7905]);
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cd-v141-'));
+  try {
+    // B7: UTF-8 BOM parses cleanly; corrupted JSON refuses to overwrite
+    const bomDir = path.join(tmp, 'bom');
+    fs.mkdirSync(bomDir, { recursive: true });
+    fs.writeFileSync(path.join(bomDir, 'settings.json'), '\uFEFF{"keep":true}', 'utf8');
+    const rBom = hardenClaudeSettings(bomDir, false);
+    assert.equal(rBom.status, 'updated');
+    assert.equal(JSON.parse(fs.readFileSync(path.join(bomDir, 'settings.json'), 'utf8')).keep, true);
+
+    const badDir = path.join(tmp, 'bad');
+    fs.mkdirSync(badDir, { recursive: true });
+    fs.writeFileSync(path.join(badDir, 'settings.json'), '{broken json', 'utf8');
+    const rBad = hardenClaudeSettings(badDir, false);
+    assert.equal(rBad.status, 'error');
+    assert.equal(fs.readFileSync(path.join(badDir, 'settings.json'), 'utf8'), '{broken json');
+
+    // B4: open isolated browser blocks switching to a different exit without closing first
+    const profDir = path.join(tmp, 'profile-2');
+    fs.mkdirSync(profDir, { recursive: true });
+    const g1 = checkIsolatedBrowserExitGuard(profDir, 'http://127.0.0.1:7901', { isOpen: () => false });
+    assert.equal(g1.ok, true);
+    fs.writeFileSync(g1.exitFile, JSON.stringify(g1.record), 'utf8');
+    // Same exit while open -> allowed
+    assert.equal(checkIsolatedBrowserExitGuard(profDir, 'http://127.0.0.1:7901', { isOpen: () => true }).ok, true);
+    // Different exit while open -> BLOCKED (no credentials saved in defender-exit.json)
+    const g2 = checkIsolatedBrowserExitGuard(profDir, 'http://127.0.0.1:7902', { isOpen: () => true });
+    assert.equal(g2.ok, false);
+    assert.match(g2.reason, /旧出口/);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

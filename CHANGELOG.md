@@ -2,6 +2,15 @@
 
 All notable changes to **Claude Defender** are documented in this file.
 
+## [1.4.1] - 2026-12-22
+
+### Security & Hardening (Cross-Audited from Production Multi-Account Loop + VPS)
+- **Auto-Bridge in `run` (`scripts/claude-defender.mjs`)**: Automatically wraps `socks5://`, `socks5h://`, and authenticated (`user:pass`) upstream proxies through an ephemeral loopback `socks5-http-bridge` in `cmdRun`, fixing Claude CLI `UnsupportedProtocol` errors and keeping proxy passwords out of child process environment variables; strips inherited `NO_PROXY` exceptions and locks `NO_PROXY=localhost,127.0.0.1,::1`.
+- **Open-Browser Exit Switch Guard (B4)**: `cmdBrowser` now records a password-free SHA-256 exit fingerprint (`defender-exit.json`) and blocks launching an isolated Chrome slot if its existing window is still open on a different proxy exit (preventing Chromium from silently reusing the old IP).
+- **Corrupted / BOM `settings.json` Protection (B7)**: `hardenClaudeSettings` safely strips UTF-8 BOM and refuses to overwrite invalid JSON instead of wiping user hooks/plugins.
+- **Sanitized Proxy Error Messages (B11) & Port Hardening**: `parseProxyLine` never echoes raw credentials in parse errors and supports `https://` (`tls: true`); `allocatePorts` reserves whitelist ports (`7904` / `17904`); `testTcp` uses `setImmediate` to prevent false timeouts during event-loop stalls.
+- **Automated Test Suite (`25/25` passing)**: Added dedicated regression tests for B4, B7, B11, `https://` TLS proxies, and whitelist port reservation.
+
 ## [1.4.0] - 2026-12-22
 
 ### Added

@@ -157,7 +157,7 @@ export function testTcp(proxyUrl, timeoutMs) {
       try { sock.destroy(); } catch { /* ignore */ }
       resolve({ ok, host: info.host, port: info.port, label: info.label, latencyMs: Date.now() - started, error });
     };
-    const timer = setTimeout(() => finish(false, `连接超时 >${limit}ms`), limit);
+    const timer = setTimeout(() => setImmediate(() => finish(false, `连接超时 >${limit}ms`)), limit);
     sock.once('connect', () => finish(true));
     sock.once('error', (e) => finish(false, e.code || e.message));
   });
@@ -438,15 +438,21 @@ export function saveManifest(manifest, manifestFile = defaultManifestPath()) {
 }
 
 // ---------------------------------------------------------------- 2. clash generator
-export function parseProxyLine(rawLine) {
+export function parseProxyLine(rawLine, lineNo = null) {
   const line = String(rawLine || '').trim();
   if (!line || line.startsWith('#') || line.startsWith('//')) return null;
+  const locHint = lineNo ? `第 ${lineNo} 行` : '该行';
   if (/^(?:https?|socks5h?):\/\//i.test(line)) {
-    const u = new URL(line);
+    let u;
+    try { u = new URL(line); } catch { throw new Error(`${locHint}代理地址格式无效（为防泄密不回显原内容）`); }
     const port = Number(u.port) || defaultPortFor(u.protocol);
-    if (!u.hostname || !Number.isInteger(port) || port < 1 || port > 65535) throw new Error(`端口无效：${line.slice(0, 60)}`);
+    if (!u.hostname || !Number.isInteger(port) || port < 1 || port > 65535) {
+      throw new Error(`${locHint}代理端口无效（仅允许 1–65535）`);
+    }
+    const proto = u.protocol.toLowerCase();
     return {
-      type: u.protocol.toLowerCase().startsWith('socks') ? 'socks5' : 'http',
+      type: proto.startsWith('socks') ? 'socks5' : 'http',
+      ...(proto === 'https:' && { tls: true }),
       server: u.hostname,
       port,
       username: decodeURIComponent(u.username || ''),
@@ -459,7 +465,9 @@ export function parseProxyLine(rawLine) {
   const parts = rest.split(':');
   if (parts.length === 2 || parts.length >= 4) {
     const server = parts[0].trim(), port = Number(parts[1].trim());
-    if (!server || !Number.isInteger(port) || port < 1 || port > 65535) throw new Error(`无法解析：${line.slice(0, 60)}`);
+    if (!server || !Number.isInteger(port) || port < 1 || port > 65535) {
+      throw new Error(`${locHint}无法解析代理主机或端口（为防泄密不回显账密）`);
+    }
     return {
       type,
       server,
@@ -468,23 +476,25 @@ export function parseProxyLine(rawLine) {
       password: parts.length >= 4 ? parts.slice(3).join(':') : '',
     };
   }
-  throw new Error(`不支持的代理格式：${line.slice(0, 60)}`);
+  throw new Error(`${locHint}不支持的代理格式（请用 http://账密@IP:端口、socks5://账密@IP:端口 或 IP:端口:账号:密码）`);
 }
 
-export function allocatePorts(count, startPort = 7898) {
+export function allocatePorts(count, startPort = 7898, taken = []) {
   const ports = [];
+  const skip = new Set((taken || []).map(Number).filter(Number.isInteger));
   let p = Number(startPort) || 7898;
   while (ports.length < count) {
-    if (!RESERVED_LOCAL_PORTS.has(p)) ports.push(p);
+    if (!RESERVED_LOCAL_PORTS.has(p) && !skip.has(p)) ports.push(p);
     p++;
   }
   return ports;
 }
 
 export function generateClashScript(text, { startPort = 7898, relayGroup = 'AI前置中转', whitelist = null } = {}) {
-  const parsed = String(text || '').split(/\r?\n/).map(parseProxyLine).filter(Boolean);
+  const parsed = String(text || '').split(/\r?\n/).map((l, idx) => parseProxyLine(l, idx + 1)).filter(Boolean);
   if (!parsed.length) throw new Error('未解析到有效代理行（每行一条：http://账密@IP:端口、socks5://账密@IP:端口 或 IP:端口:账号:密码）');
-  const ports = allocatePorts(parsed.length, startPort);
+  const reservedWl = whitelist ? [Number(whitelist.localPort) || 7904, Number(whitelist.rawPort) || 17904] : [];
+  const ports = allocatePorts(parsed.length, startPort, reservedWl);
   const pool = parsed.map((p, i) => ({
     name: i === 0 ? 'Static-ISP' : `Static-ISP-${i + 1}`,
     ...p,
@@ -498,14 +508,14 @@ export function generateClashScript(text, { startPort = 7898, relayGroup = 'AI�
       hop1: {
         server: String(whitelist.hop1.server).trim(),
         port: Number(whitelist.hop1.port) || 443,
-        username: String(whitelist.hop1.username || 'sgclient').trim(),
+        username: String(whitelist.hop1.username || 'sshuser').trim(),
         privateKey: String(whitelist.hop1.privateKey || 'keys/node1.key').trim(),
         hostKey: whitelist.hop1.hostKey ? (Array.isArray(whitelist.hop1.hostKey) ? whitelist.hop1.hostKey : [String(whitelist.hop1.hostKey)]) : [],
       },
       hop2: {
         server: String(whitelist.hop2.server).trim(),
         port: Number(whitelist.hop2.port) || 443,
-        username: String(whitelist.hop2.username || 'sgclient').trim(),
+        username: String(whitelist.hop2.username || 'sshuser').trim(),
         privateKey: String(whitelist.hop2.privateKey || 'keys/node2.key').trim(),
         hostKey: whitelist.hop2.hostKey ? (Array.isArray(whitelist.hop2.hostKey) ? whitelist.hop2.hostKey : [String(whitelist.hop2.hostKey)]) : [],
       },
@@ -826,7 +836,19 @@ export function discoverClaudeSlots(homeDir = os.homedir()) {
 
 export function hardenClaudeSettings(dir, dryRun = false) {
   const file = path.join(dir, 'settings.json');
-  const prev = readJsonSafe(file, {}) || {};
+  let prev = {};
+  if (fs.existsSync(file)) {
+    const raw = fs.readFileSync(file, 'utf8');
+    try {
+      const parsed = JSON.parse(raw.replace(/^\uFEFF/, ''));
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        return { file, status: 'error', error: 'settings.json 根节点不是对象，为防覆盖已跳过' };
+      }
+      prev = parsed;
+    } catch (e) {
+      return { file, status: 'error', error: `settings.json 格式损坏（${e.message}），为防丢失配置已拒绝覆盖` };
+    }
+  }
   const prevEnv = (prev.env && typeof prev.env === 'object') ? prev.env : {};
   const nextEnv = { ...prevEnv };
   let changed = false;
@@ -1254,6 +1276,35 @@ function resolveSlotProxyAndPeers(slot, explicitProxy, manifestPath) {
   return { proxy, peers, savedTz: entry.tz || '' };
 }
 
+function isProfileLockActive(userDataDir) {
+  for (const lockName of ['SingletonLock', 'lockfile']) {
+    const p = path.join(userDataDir, lockName);
+    if (fs.existsSync(p)) return true;
+    try {
+      fs.lstatSync(p); // SingletonLock on Linux/macOS is a dangling symlink while Chrome is open
+      return true;
+    } catch { /* not present */ }
+  }
+  return false;
+}
+
+export function checkIsolatedBrowserExitGuard(userDataDir, proxyUrl, { isOpen = isProfileLockActive } = {}) {
+  const exitFile = path.join(userDataDir, 'defender-exit.json');
+  const via = proxyUrl ? crypto.createHash('sha256').update(String(proxyUrl)).digest('hex').slice(0, 16) : '';
+  const info = proxyUrl ? parseProxyUrl(proxyUrl) : null;
+  const label = info ? info.label : '';
+  if (isOpen(userDataDir)) {
+    const prev = readJsonSafe(exitFile, null);
+    if (prev && prev.via !== via) {
+      return {
+        ok: false,
+        reason: `隔离 Chrome 窗口仍开着且绑定的是旧出口（${prev.label || '本机网络'}），与当前出口（${label || '本机网络'}）不一致！Chrome 复用进程会忽略新代理参数，请先彻底关闭该槽位 Chrome 窗口后再启动。`,
+      };
+    }
+  }
+  return { ok: true, record: { via, label, updatedAt: new Date().toISOString() }, exitFile };
+}
+
 async function cmdBrowser(flags) {
   const resolved = resolveEffectiveSlot(flags);
   const slot = resolved.slot;
@@ -1267,7 +1318,9 @@ async function cmdBrowser(flags) {
   if (proxy) {
     pInfo = parseProxyUrl(proxy);
     if (!pInfo) die('代理地址格式无效');
-    if (pInfo.hasAuth) die('Chrome --proxy-server 不支持直接带账密，请先用 clash 子命令映射到本地端口（如 http://127.0.0.1:7901）');
+    if (pInfo.hasAuth) {
+      die('Chrome --proxy-server 不支持直接带账密：请先用 clash 子命令映射到本地端口，或先启动本地桥接：node scripts/socks5-http-bridge.mjs --upstream-file <0600文件> --port 18081');
+    }
     if (flags.strict || flags['auto-tz']) {
       const gate = await runGate(proxy, { peers });
       if (!gate.ok) die(`Fail-Closed 门禁拦截：\n  - ${gate.reasons.join('\n  - ')}`);
@@ -1284,7 +1337,10 @@ async function cmdBrowser(flags) {
   if (!chrome) die('未检测到 Google Chrome，请先安装 Chrome');
   const baseDir = flags['data-dir'] || path.join(os.homedir(), '.claude-defender', 'profiles');
   const userDataDir = path.join(baseDir, `claude-${slot}`);
+  const exitGuard = checkIsolatedBrowserExitGuard(userDataDir, proxy || '');
+  if (!exitGuard.ok) die(`Fail-Closed 拦截（防旧窗口偷走旧 IP）：${exitGuard.reason}`);
   hardenChromeProfileDir(userDataDir, { acceptLanguages: acceptLang || 'en-US,en' });
+  writeJsonAtomic(exitGuard.exitFile, exitGuard.record, true);
 
   const env = { ...process.env };
   if (detectedTz) env.TZ = detectedTz;
@@ -1327,11 +1383,22 @@ async function cmdRun(flags, rest) {
     if (!tcp.ok) die(`Fail-Closed 拦截：账号 ${slot} 专属代理 ${tcp.label || proxy} 未就绪（${tcp.error}），已拒绝启动以防泄漏 IP`);
   }
 
+  // 自动桥接 socks5/socks5h 与带账密代理（解决 Claude CLI 报 UnsupportedProtocol，且绝不把代理账密塞进子进程 env！）
+  const pInfo = parseProxyUrl(proxy);
+  let effectiveProxy = proxy;
+  let activeBridge = null;
+  if (pInfo && (pInfo.protocol.startsWith('socks') || pInfo.hasAuth)) {
+    const { createSocks5HttpBridge } = await import('./socks5-http-bridge.mjs');
+    activeBridge = createSocks5HttpBridge(proxy);
+    const bound = await activeBridge.listen(0, '127.0.0.1');
+    effectiveProxy = bound.url;
+  }
+
   const env = { ...process.env };
   for (const k of Object.keys(env)) {
-    if (/^(?:http_proxy|https_proxy|all_proxy|ANTHROPIC_|CLAUDECODE$|CLAUDE_CONFIG_DIR$|CODEX_HOME$|OPENAI_API_KEY$|CODEX_API_KEY$)/i.test(k)) delete env[k];
+    if (/^(?:http_proxy|https_proxy|all_proxy|no_proxy|ANTHROPIC_|CLAUDECODE$|CLAUDE_CONFIG_DIR$|CODEX_HOME$|OPENAI_API_KEY$|CODEX_API_KEY$)/i.test(k)) delete env[k];
   }
-  for (const k of ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY']) env[k] = env[k.toLowerCase()] = proxy;
+  for (const k of ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY']) env[k] = env[k.toLowerCase()] = effectiveProxy;
   env.NO_PROXY = env.no_proxy = 'localhost,127.0.0.1,::1';
   if (detectedTz) env.TZ = detectedTz;
 
@@ -1350,8 +1417,9 @@ async function cmdRun(flags, rest) {
   const bin = rest[0] === tool ? rest[0] : tool;
   const args = rest[0] === tool ? rest.slice(1) : rest;
   const child = spawn(bin, args, { stdio: 'inherit', env, shell: process.platform === 'win32' });
-  child.on('exit', (code) => process.exit(code ?? 0));
-  child.on('error', (e) => die(`启动 ${bin} 失败：${e.message}`));
+  const closeBridge = async () => { if (activeBridge) { try { await activeBridge.close(); } catch { /* ignore */ } } };
+  child.on('exit', async (code) => { await closeBridge(); process.exit(code ?? 0); });
+  child.on('error', async (e) => { await closeBridge(); die(`启动 ${bin} 失败：${e.message}`); });
 }
 
 // ---------------------------------------------------------------- 5. slot cleanup (safe reversible archive) & killswitch plan
