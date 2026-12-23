@@ -2,6 +2,13 @@
 
 All notable changes to **Claude Defender** are documented in this file.
 
+## [1.5.0] - 2026-12-22
+
+### Security (Red-Team Hardened Workspace Sandbox)
+- **Fail-Closed Catch-All Matcher (`*`) & `PreSkillShellCommand` (`scripts/workspace-sandbox-guard.mjs`)**: Upgrades hook installation to exec-form (`command` + `args`, `timeout: 10`, `onFailure: "block"`) with `matcher: "*"` so unknown/future file tools are denied by default, adds `PreSkillShellCommand` coverage, blocks `ReadMcpResourceTool` and `WebFetch file://` by default, and enforces an explicit `trustedMcpTools` allowlist for `mcp__*` tools.
+- **Deep Shell & Path Anti-Bypass Engine**: Blocks env-var expansions (`$HOME` / `%USERPROFILE%`), `git -C` / `--work-tree` / `--git-dir` external repo jumps, `@file` mentions, inline interpreter escapes (`node -e/-p`, `python -c`, PowerShell `[IO.File]::ReadAllText`), `Glob`/`Grep` `../` patterns, bare junction/symlink names, `/proc/self/environ`, `.npmrc`/`.pypirc`/`.netrc`, `.config/gcloud`, `settings.local.json`, and Loop internal sockets.
+- **Immutable Anchor & Read-Only Policy Support**: Anchors dynamic `cwd` mode to `CLAUDE_PROJECT_DIR` / `CLAUDE_DEFENDER_WORKSPACE_ROOT`, supports `CLAUDE_CODE_DISABLE_FILE_MENTIONS=1`, and mounts root-owned `/etc/claude-defender/sandbox-policy.json` in `install/vps-bootstrap.sh` for tamper-proof Linux `bwrap` execution.
+
 ## [1.4.1] - 2026-12-22
 
 ### Security & Hardening (Cross-Audited from Production Multi-Account Loop + VPS)

@@ -742,6 +742,7 @@ test('workspace-sandbox-guard enforces folder confinement, read-only skills, cro
       fs.mkdirSync(d, { recursive: true });
     }
     fs.writeFileSync(path.join(workA, 'index.js'), 'console.log(1);\n', 'utf8');
+    fs.mkdirSync(path.join(workA, 'nested'), { recursive: true });
     fs.writeFileSync(path.join(workB, 'secret.txt'), 'nope\n', 'utf8');
     fs.writeFileSync(path.join(ownSkill, 'SKILL.md'), '# skill\n', 'utf8');
     fs.writeFileSync(path.join(sharedSkill, 'SKILL.md'), '# shared\n', 'utf8');
@@ -749,58 +750,91 @@ test('workspace-sandbox-guard enforces folder confinement, read-only skills, cro
     fs.writeFileSync(path.join(otherClaude, 'settings.json'), '{}', 'utf8');
     fs.writeFileSync(path.join(sshDir, 'id_ed25519'), 'key', 'utf8');
 
-    const policyCwd = { version: 1, mode: 'cwd', allowSkillDirs: true, extraReadOnlyRoots: [], slots: {} };
+    const policyCwd = { version: 1, mode: 'cwd', allowSkillDirs: true, extraReadOnlyRoots: [], trustedMcpTools: ['mcp__playwright__*'], slots: {} };
     const ctx = { env: { CLAUDE_CONFIG_DIR: ownClaude }, homeDir: fakeHome };
+    const pinnedCtx = { env: { CLAUDE_CONFIG_DIR: ownClaude, CLAUDE_PROJECT_DIR: workA }, homeDir: fakeHome };
 
-    // 1. Inside workspace: Read & Write allowed
+    // 1. Inside workspace & CLAUDE_PROJECT_DIR anchor
     assert.equal(evaluateToolCall({ tool_name: 'Read', cwd: workA, tool_input: { file_path: path.join(workA, 'index.js') } }, policyCwd, ctx).allow, true);
+    assert.equal(evaluateToolCall({ tool_name: 'Read', cwd: path.join(workA, 'nested'), tool_input: { file_path: '../index.js' } }, policyCwd, pinnedCtx).allow, true);
+    assert.equal(evaluateToolCall({ tool_name: 'Read', cwd: workB, tool_input: { file_path: path.join(workB, 'secret.txt') } }, policyCwd, pinnedCtx).allow, false);
     assert.equal(evaluateToolCall({ tool_name: 'Write', cwd: workA, tool_input: { file_path: path.join(workA, 'new.js') } }, policyCwd, ctx).allow, true);
 
-    // 2. Built-in Skill / MCP tools allowed
+    // 2. Skill / trusted MCP vs untrusted MCP / ReadMcpResourceTool / WebFetch file:// / unknown future tools
     assert.equal(evaluateToolCall({ tool_name: 'Skill', cwd: workA, tool_input: { skill: 'claude-defender' } }, policyCwd, ctx).allow, true);
+    assert.equal(evaluateToolCall({ tool_name: 'Skill', cwd: workA, tool_input: {} }, policyCwd, ctx).allow, false);
     assert.equal(evaluateToolCall({ tool_name: 'mcp__playwright__browser_navigate', cwd: workA, tool_input: {} }, policyCwd, ctx).allow, true);
+    assert.equal(evaluateToolCall({ tool_name: 'mcp__filesystem__read_file', cwd: workA, tool_input: {} }, policyCwd, ctx).allow, false);
+    assert.equal(evaluateToolCall({ tool_name: 'ReadMcpResourceTool', cwd: workA, tool_input: { uri: 'file:///outside/secret' } }, policyCwd, ctx).allow, false);
+    assert.equal(evaluateToolCall({ tool_name: 'WebFetch', cwd: workA, tool_input: { url: 'file:///outside/secret' } }, policyCwd, ctx).allow, false);
+    assert.equal(evaluateToolCall({ tool_name: 'WebFetch', cwd: workA, tool_input: { url: 'https://example.com' } }, policyCwd, ctx).allow, true);
+    assert.equal(evaluateToolCall({ tool_name: 'FutureFileTool', cwd: workA, tool_input: { file_path: path.join(workA, 'index.js') } }, policyCwd, ctx).allow, false);
 
     // 3. Read-only access to own skills & ~/.agents/skills allowed; Write to skills BLOCKED
     assert.equal(evaluateToolCall({ tool_name: 'Read', cwd: workA, tool_input: { file_path: path.join(ownSkill, 'SKILL.md') } }, policyCwd, ctx).allow, true);
     assert.equal(evaluateToolCall({ tool_name: 'Read', cwd: workA, tool_input: { file_path: path.join(sharedSkill, 'SKILL.md') } }, policyCwd, ctx).allow, true);
     assert.equal(evaluateToolCall({ tool_name: 'Write', cwd: workA, tool_input: { file_path: path.join(sharedSkill, 'SKILL.md') } }, policyCwd, ctx).allow, false);
 
-    // 4. Outside project folder & ../ traversal BLOCKED
+    // 4. Outside project folder, ../ traversal, Glob/Grep escape patterns BLOCKED
     assert.equal(evaluateToolCall({ tool_name: 'Read', cwd: workA, tool_input: { file_path: path.join(workB, 'secret.txt') } }, policyCwd, ctx).allow, false);
     assert.equal(evaluateToolCall({ tool_name: 'Read', cwd: workA, tool_input: { file_path: '../proj-b/secret.txt' } }, policyCwd, ctx).allow, false);
     assert.equal(evaluateToolCall({ tool_name: 'Glob', cwd: workA, tool_input: { path: workB, pattern: '**/*' } }, policyCwd, ctx).allow, false);
+    assert.equal(evaluateToolCall({ tool_name: 'Glob', cwd: workA, tool_input: { path: workA, pattern: '../proj-b/**' } }, policyCwd, ctx).allow, false);
+    assert.equal(evaluateToolCall({ tool_name: 'Grep', cwd: workA, tool_input: { path: workA, pattern: 'secret', glob: '../proj-b/**' } }, policyCwd, ctx).allow, false);
+    assert.equal(evaluateToolCall({ tool_name: 'Glob', cwd: workA, tool_input: { path: workA } }, policyCwd, ctx).allow, false);
 
-    // 5. Cross-slot (.claude-2) & own .credentials.json & .ssh & Clash Script.js BLOCKED
+    // 5. Cross-slot (.claude-2), own .credentials.json, .ssh, Clash Script.js BLOCKED
     assert.equal(evaluateToolCall({ tool_name: 'Read', cwd: workA, tool_input: { file_path: path.join(otherClaude, 'settings.json') } }, policyCwd, ctx).allow, false);
     assert.equal(evaluateToolCall({ tool_name: 'Read', cwd: workA, tool_input: { file_path: path.join(ownClaude, '.credentials.json') } }, policyCwd, ctx).allow, false);
     assert.equal(evaluateToolCall({ tool_name: 'Read', cwd: workA, tool_input: { file_path: path.join(sshDir, 'id_ed25519') } }, policyCwd, ctx).allow, false);
     assert.equal(evaluateToolCall({ tool_name: 'Read', cwd: workA, tool_input: { file_path: path.join(fakeHome, 'AppData', 'Roaming', 'io.github.clash-verge-rev.clash-verge-rev', 'profiles', 'Script.js') } }, policyCwd, ctx).allow, false);
 
-    // 6. Bash escapes BLOCKED; safe in-workspace Bash allowed
+    // 6. Bash & PowerShell escapes (env expansion, git -C/--work-tree/--git-dir, node -e/-p, @file, [IO.File]) BLOCKED
     assert.equal(evaluateToolCall({ tool_name: 'Bash', cwd: workA, tool_input: { command: 'git status && npm test' } }, policyCwd, ctx).allow, true);
-    assert.equal(evaluateToolCall({ tool_name: 'Bash', cwd: workA, tool_input: { command: 'cd ../proj-b && ls' } }, policyCwd, ctx).allow, false);
-    assert.equal(evaluateToolCall({ tool_name: 'Bash', cwd: workA, tool_input: { command: 'cat ~/.ssh/id_ed25519' } }, policyCwd, ctx).allow, false);
-    assert.equal(evaluateToolCall({ tool_name: 'Bash', cwd: workA, tool_input: { command: 'cat ~/.claude-2/settings.json' } }, policyCwd, ctx).allow, false);
-    assert.equal(evaluateToolCall({ tool_name: 'Bash', cwd: workA, tool_input: { command: `cat "${path.join(workB, 'secret.txt')}"` } }, policyCwd, ctx).allow, false);
+    assert.equal(evaluateToolCall({ tool_name: 'Bash', cwd: workA, tool_input: {} }, policyCwd, ctx).allow, false);
+    for (const command of [
+      'cd ../proj-b && ls',
+      'cat ~/.ssh/id_ed25519',
+      'cat ~/.claude-2/settings.json',
+      `cat "${path.join(workB, 'secret.txt')}"`,
+      'cat $HOME/secret.txt',
+      'node -e "require(\'fs\').readFileSync(\'../proj-b/secret.txt\')"',
+      `git -C${workB} status`,
+      `git --work-tree=${workB} status`,
+      `git --git-dir=${workB} status`,
+      `cat @../${path.basename(workB)}/secret.txt`,
+      `node -p "require('fs').readFileSync('../${path.basename(workB)}/secret.txt')"`,
+    ]) {
+      assert.equal(evaluateToolCall({ tool_name: 'Bash', cwd: workA, tool_input: { command } }, policyCwd, ctx).allow, false, command);
+    }
+    assert.equal(evaluateToolCall({ tool_name: 'PowerShell', cwd: workA, tool_input: { command: `[IO.File]::ReadAllText('${path.join(workB, 'secret.txt')}')` } }, policyCwd, ctx).allow, false);
 
     // 7. Static allowlist mode pins slot strictly to approved roots
     const policyPinned = { version: 1, mode: 'allowlist', allowSkillDirs: true, extraReadOnlyRoots: [], slots: { default: { mode: 'allowlist', roots: [workA] } } };
     assert.equal(evaluateToolCall({ tool_name: 'Read', cwd: workA, tool_input: { file_path: 'index.js' } }, policyPinned, ctx).allow, true);
     assert.equal(evaluateToolCall({ tool_name: 'Read', cwd: workB, tool_input: { file_path: 'secret.txt' } }, policyPinned, ctx).allow, false);
 
-    // 8. Idempotent hook installation preserves existing PreToolUse hooks
+    // 8. Idempotent exec-form hook installation (matcher *, onFailure block, timeout 10, PreSkillShellCommand)
     fs.writeFileSync(
       path.join(ownClaude, 'settings.json'),
       JSON.stringify({ hooks: { PreToolUse: [{ matcher: 'mcp__test', hooks: [{ type: 'command', command: 'echo ok' }] }] } }),
       'utf8',
     );
-    const r1 = installSandboxHookInSlot(ownClaude, { nodeBin: '/usr/bin/node', scriptPath: '/usr/local/lib/claude-defender/workspace-sandbox-guard.mjs', apply: true });
+    const nodeBin = path.posix.join('/', 'usr', 'bin', 'node');
+    const r1 = installSandboxHookInSlot(ownClaude, { nodeBin, scriptPath: '/usr/local/lib/claude-defender/workspace-sandbox-guard.mjs', apply: true });
     assert.equal(r1.status, 'installed');
-    const r2 = installSandboxHookInSlot(ownClaude, { nodeBin: '/usr/bin/node', scriptPath: '/usr/local/lib/claude-defender/workspace-sandbox-guard.mjs', apply: true });
-    assert.equal(r2.status, 'unchanged');
     const saved = JSON.parse(fs.readFileSync(path.join(ownClaude, 'settings.json'), 'utf8'));
     assert.equal(saved.hooks.PreToolUse.length, 2);
     assert.equal(saved.hooks.PreToolUse[0].matcher, 'mcp__test');
+    const pre = saved.hooks.PreToolUse[1];
+    assert.equal(pre.matcher, '*');
+    assert.equal(pre.hooks[0].command, nodeBin);
+    assert.deepEqual(pre.hooks[0].args, ['/usr/local/lib/claude-defender/workspace-sandbox-guard.mjs', '--hook']);
+    assert.equal(pre.hooks[0].onFailure, 'block');
+    assert.equal(pre.hooks[0].timeout, 10);
+    assert.equal(Array.isArray(saved.hooks.PreSkillShellCommand), true);
+    const r2 = installSandboxHookInSlot(ownClaude, { nodeBin, scriptPath: '/usr/local/lib/claude-defender/workspace-sandbox-guard.mjs', apply: true });
+    assert.equal(r2.status, 'unchanged');
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

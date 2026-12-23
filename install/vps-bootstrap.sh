@@ -87,6 +87,7 @@ run_cmd() {
 step() { printf "\n==> %s\n" "$1"; }
 ok()   { printf "  [OK] %s\n" "$1"; }
 warn() { printf "  [!]  %s\n" "$1"; }
+die()  { printf "  [FAIL] %s\n" "$1" >&2; exit 1; }
 
 echo "============================================================"
 echo "  Claude Defender · 路线 C（海外独立 VPS 生产级一键装配）"
@@ -325,11 +326,20 @@ else
   fi
   sudo -u "$TARGET_USER" node "$CLI_PATH" harden
   if [[ "$ENABLE_WORKSPACE_SANDBOX" == "1" && -f "${REPO_ROOT}/scripts/workspace-sandbox-guard.mjs" ]]; then
-    mkdir -p /usr/local/lib/claude-defender
-    install -m 0644 "${REPO_ROOT}/scripts/workspace-sandbox-guard.mjs" /usr/local/lib/claude-defender/workspace-sandbox-guard.mjs
+    install -d -m 0755 -o root -g root /usr/local/lib/claude-defender /etc/claude-defender
+    [ ! -L /usr/local/lib/claude-defender/workspace-sandbox-guard.mjs ] || die "守卫脚本目标不能是符号链接"
+    install -o root -g root -m 0644 "${REPO_ROOT}/scripts/workspace-sandbox-guard.mjs" /usr/local/lib/claude-defender/workspace-sandbox-guard.mjs
+    if [[ ! -e /etc/claude-defender/sandbox-policy.json ]]; then
+      printf '%s\n' '{"version":1,"mode":"cwd","allowSkillDirs":true,"extraReadOnlyRoots":[],"trustedMcpTools":[],"slots":{}}' > /etc/claude-defender/sandbox-policy.json
+    fi
+    [ ! -L /etc/claude-defender/sandbox-policy.json ] || die "策略文件不能是符号链接"
+    chown root:root /etc/claude-defender/sandbox-policy.json
+    chmod 0644 /etc/claude-defender/sandbox-policy.json
     NODE_BIN="$(command -v node || echo /usr/bin/node)"
     sudo -u "$TARGET_USER" "$NODE_BIN" /usr/local/lib/claude-defender/workspace-sandbox-guard.mjs install \
-      --apply --node-bin "$NODE_BIN" --script-path /usr/local/lib/claude-defender/workspace-sandbox-guard.mjs
+      --apply --policy /etc/claude-defender/sandbox-policy.json --node-bin "$NODE_BIN" --script-path /usr/local/lib/claude-defender/workspace-sandbox-guard.mjs
+    chown root:root /usr/local/lib/claude-defender/workspace-sandbox-guard.mjs /etc/claude-defender/sandbox-policy.json
+    chmod 0644 /usr/local/lib/claude-defender/workspace-sandbox-guard.mjs /etc/claude-defender/sandbox-policy.json
     ok "已安装只读不可篡改工作区沙箱 Hook（/usr/local/lib/claude-defender/workspace-sandbox-guard.mjs，兼容 bwrap）"
   fi
   if [[ "$INSTALL_CLAUDE_CLI" == "1" ]]; then
