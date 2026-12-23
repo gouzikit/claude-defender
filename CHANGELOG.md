@@ -2,6 +2,18 @@
 
 All notable changes to **Claude Defender** are documented in this file.
 
+## [1.5.1] - 2026-12-23
+
+### Security hardening
+- WebFetch defaults to public HTTPS with explicit HTTP opt-in and blocks local or reserved IPv4 ranges, IPv6 literals, non-canonical numeric hosts, cloud metadata and internal DNS suffixes. Hook mode performs no local DNS lookup.
+- The loopback bridge has a per-instance authentication token, bounded concurrency, connect and idle timeouts, and child-process termination on unexpected bridge failure. Upstream failures remain fail-closed.
+- Browser JSON corruption is backed up and reported before any profile write. Empty configuration replacement is never attempted.
+- Gate results require a fresh successful exit-IP observation. Proxy credentials stay out of bridge child arguments, logs and display output.
+- The VPS bootstrap stores credentialed proxy URLs in a 0600 file and avoids passing them to curl as command-line arguments.
+
+### Docs
+- Added a beginner-friendly 3-minute How-To quickstart section to `README.md` (covering `npx skills add`, the zero-backend online Playground, and `audit --html --open` + workspace sandbox installation).
+
 ## [1.5.0] - 2026-12-22
 
 ### Security (Red-Team Hardened Workspace Sandbox)

@@ -23,6 +23,7 @@
  */
 
 import fs from 'node:fs';
+import { diagnosticView } from './claude-defender.mjs';
 import os from 'node:os';
 import path from 'node:path';
 import tls from 'node:tls';
@@ -54,7 +55,7 @@ export function normalizeProxyKey(raw) {
     const port = Number(u.port) || (proto.startsWith('socks') ? 1080 : proto === 'https:' ? 443 : 80);
     return `${proto}//${host}:${port}`;
   } catch {
-    return s.replace(/\/+$/, '').toLowerCase();
+    return '';
   }
 }
 
@@ -120,7 +121,7 @@ export function auditClaudeSlotSettings(slotDir) {
     result.issues.push({
       severity: 'BLOCK',
       code: 'SETTINGS_INVALID_JSON',
-      message: `${file} is invalid JSON (${err.message}); fix manually before running harden`,
+      message: `${file} contains invalid JSON. Repair the file before running harden`,
     });
     return result;
   }
@@ -238,9 +239,10 @@ export async function probeExitThroughUpstream(upstreamUrl, timeoutMs = 12000) {
           const ip = kv.ip || '';
           const loc = (kv.loc || '').toUpperCase();
           const colo = kv.colo || '';
-          if (!ip) return finish(new Error('Trace response missing ip field'));
+          if (!net.isIP(ip)) return finish(new Error('Trace response missing valid ip field'));
           finish(null, {
             maskedProxy: up.masked,
+            observedAt: new Date().toISOString(),
             ip,
             isIPv6: net.isIP(ip) === 6,
             country: loc,
@@ -447,22 +449,40 @@ function parseCliArgs(argv) {
     else if (a === '--retire-check') opts.retireCheck = true;
     else if (a === '--home') opts.home = argv[++i] || os.homedir();
     else if (a === '--slots-json') opts.slotsJson = argv[++i] || '';
+    else if (a === '--proxies-file') opts.proxiesFile = argv[++i] || '';
     else if (a === '--proxies') {
       const list = (argv[++i] || '').split(',').map((x) => x.trim()).filter(Boolean);
+      for (const value of list) {
+        const parsed = parseUpstreamUrl(value);
+        if (parsed.username || parsed.password) throw new Error('含凭据代理不得放在命令行，请使用权限为 0600 的 --proxies-file');
+      }
       opts.proxies.push(...list);
     }
   }
   return opts;
 }
 
+function readProxiesFile(fileName) {
+  const file = path.resolve(String(fileName || '').trim());
+  if (!file) throw new Error('--proxies-file 路径为空');
+  const stat = fs.statSync(file);
+  if (!stat.isFile()) throw new Error('--proxies-file 不是普通文件');
+  if (process.platform !== 'win32' && (stat.mode & 0o077) !== 0) throw new Error('--proxies-file 权限必须为 0600');
+  const lines = fs.readFileSync(file, 'utf8').split(/\r?\n/).map((v) => v.trim()).filter((v) => v && !v.startsWith('#'));
+  if (!lines.length) throw new Error('--proxies-file 没有可用代理');
+  for (const value of lines) parseUpstreamUrl(value);
+  return lines;
+}
+
 async function main() {
   const opts = parseCliArgs(process.argv.slice(2));
+  if (opts.proxiesFile) opts.proxies.push(...readProxiesFile(opts.proxiesFile));
   if (opts.help) {
     console.log(`Claude Defender · Remote VPS & Multi-Slot Anti-Ban Auditor
 
 Usage:
   node scripts/vps-exit-audit.mjs [--json] [--retire-check]
-  node scripts/vps-exit-audit.mjs --proxies "socks5h://u:p@ip:port,http://u:p@ip:port"
+  node scripts/vps-exit-audit.mjs --proxies-file ~/.claude-defender/proxies.txt
   node scripts/vps-exit-audit.mjs --slots-json /path/to/slots.json
 `);
     process.exit(0);
@@ -479,7 +499,9 @@ Usage:
   // Build slot -> proxy map
   const slotMap = {};
   if (opts.slotsJson) {
-    const data = JSON.parse(fs.readFileSync(opts.slotsJson, 'utf8'));
+    let data;
+    try { data = JSON.parse(fs.readFileSync(opts.slotsJson, 'utf8')); }
+    catch { throw Error('Invalid slots file'); }
     for (const [k, v] of Object.entries(data)) {
       if (typeof v === 'string' && v.trim()) slotMap[k] = v.trim();
     }
@@ -487,6 +509,13 @@ Usage:
   opts.proxies.forEach((p, idx) => {
     slotMap[`proxy-${idx + 1}`] = p;
   });
+  if (!Object.keys(slotMap).length) {
+    findings.push({
+      severity: 'WARN',
+      code: 'NO_PROXY_EVIDENCE',
+      message: 'No configured proxy was available for a fresh exit probe, so this audit cannot return PASS',
+    });
+  }
 
   // Check duplicate proxy assignments (normalized)
   const dups = detectDuplicateSlotProxies(slotMap);
@@ -529,11 +558,11 @@ Usage:
         seenExitIps.set(probe.ip, slot);
       }
     } catch (err) {
-      exitProbes.push({ slot, ok: false, maskedProxy: maskProxyUrl(url), error: err.message });
+      exitProbes.push({ slot, ok: false, maskedProxy: maskProxyUrl(url), error: 'Upstream probe failed' });
       findings.push({
         severity: 'BLOCK',
         code: 'UPSTREAM_PROXY_UNREACHABLE',
-        message: `Slot "${slot}" upstream proxy failed (${maskProxyUrl(url)}): ${err.message}`,
+        message: `Slot "${slot}" upstream proxy failed (${maskProxyUrl(url)})`,
       });
     }
   }
@@ -547,24 +576,28 @@ Usage:
     });
   }
 
+  if (exitProbes.some(p => {
+    const age = Date.now() - Date.parse(p.observedAt || '');
+    return p.ok && (!Number.isFinite(age) || age > 60000 || age < -5000);
+  })) findings.push({ severity: 'BLOCK', code: 'STALE_PROXY_EVIDENCE', message: 'Exit probe evidence expired' });
   const blockers = findings.filter((f) => f.severity === 'BLOCK').length;
   const warnings = findings.filter((f) => f.severity === 'WARN').length;
   const verdict = blockers > 0 ? 'BLOCK' : warnings > 0 ? 'WARN' : 'PASS';
-  const summary = { verdict, blockers, warnings, findings, slotReports, exitProbes, retireLeftovers };
+  const summary = diagnosticView({ verdict, blockers, warnings, findings, slotReports, exitProbes, retireLeftovers });
 
   if (opts.json) {
     console.log(JSON.stringify(summary, null, 2));
   } else {
     console.log(`=== Claude Defender · VPS & Multi-Slot Audit [${verdict}] ===`);
     console.log(`Blockers: ${blockers} | Warnings: ${warnings} | Slots scanned: ${slotReports.length}`);
-    for (const p of exitProbes) {
+    for (const p of summary.exitProbes) {
       if (p.ok) {
         console.log(`  [EXIT] ${p.slot}: ${p.ip} (${p.country} / CF:${p.colo}) ${p.latencyMs}ms via ${p.maskedProxy}`);
       } else {
         console.log(`  [FAIL] ${p.slot}: ${p.error} via ${p.maskedProxy}`);
       }
     }
-    for (const f of findings) {
+    for (const f of summary.findings) {
       console.log(`  [${f.severity}] (${f.code}) ${f.message}`);
     }
     if (!findings.length) {

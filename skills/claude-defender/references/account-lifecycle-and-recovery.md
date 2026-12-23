@@ -80,7 +80,7 @@ node scripts/claude-defender.mjs cleanup --slot 2 --apply
   - Windows：打开「凭据管理器 → Windows 凭据」，删除旧号可能残留的 `Claude` / `Anthropic` 相关凭据条目。
   - macOS：打开「钥匙串访问（Keychain Access）」，搜索并清除废弃槽位对应的 `Claude Code` 凭据。
 - **代理客户端与旧 VPN 日志**：如果旧号曾走过污染节点，清理 Clash/VPN 客户端历史日志与过期配置，更换**全新、从未登录过被封账号**的独立静态住宅 ISP。
-- **Shell 历史检查**：避免终端历史里长期残留明文代理账密（`http://user:pass@...`）。
+- **Shell 历史检查**：避免终端历史里长期残留明文代理账密。
 
 ### 3. 重建路线升级决策
 

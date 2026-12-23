@@ -25,6 +25,7 @@ import {
   installShellBlock,
   findProjectSlot,
   renderAuditHtml,
+  diagnosticView,
   installClaudeSessionHook,
   buildSshTunnelArgs,
   testTcp,
@@ -60,6 +61,7 @@ import {
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const CLI_PATH = path.join(__dirname, 'claude-defender.mjs');
+const AUDIT_PATH = path.join(__dirname, 'vps-exit-audit.mjs');
 const SKILL_CLI_PATH = path.resolve(__dirname, '../skills/claude-defender/scripts/claude-defender.mjs');
 
 test('parseProxyLine supports URL and host:port:user:pass formats', () => {
@@ -180,9 +182,10 @@ test('hardenClaudeSettings preserves existing keys, writes privacy env, and is i
 });
 
 test('runGate enforces Fail-Closed on restricted region, IP collision, and IPv6 leak', async () => {
+  const observedAt = new Date().toISOString();
   const okProbe = async (url) => ({
     ok: true, label: url, ip: url.endsWith('7898') ? '198.51.100.10' : '203.0.113.20',
-    country: 'US', timezone: Intl.DateTimeFormat().resolvedOptions().timeZone, colo: 'IAD', latencyMs: 50,
+    country: 'US', timezone: Intl.DateTimeFormat().resolvedOptions().timeZone, colo: 'IAD', latencyMs: 50, observedAt,
   });
 
   const pass = await runGate('http://127.0.0.1:7898', {
@@ -195,14 +198,14 @@ test('runGate enforces Fail-Closed on restricted region, IP collision, and IPv6 
 
   const collision = await runGate('http://127.0.0.1:7898', {
     peers: ['http://127.0.0.1:7901'],
-    probeFn: async (url) => ({ ok: true, label: url, ip: '198.51.100.10', country: 'US', timezone: 'America/New_York', latencyMs: 40 }),
+    probeFn: async (url) => ({ ok: true, label: url, ip: '198.51.100.10', country: 'US', timezone: 'America/New_York', latencyMs: 40, observedAt }),
     ipv6Fn: () => [],
   });
   assert.equal(collision.ok, false);
   assert.equal(collision.exitCode, 2);
 
   const restricted = await runGate('http://127.0.0.1:7898', {
-    probeFn: async (url) => ({ ok: true, label: url, ip: '198.51.100.99', country: 'HK', regionWarn: '受限地区 HK', latencyMs: 40 }),
+    probeFn: async (url) => ({ ok: true, label: url, ip: '198.51.100.99', country: 'HK', regionWarn: '受限地区 HK', latencyMs: 40, observedAt }),
     ipv6Fn: () => [],
   });
   assert.equal(restricted.ok, false);
@@ -214,6 +217,16 @@ test('runGate enforces Fail-Closed on restricted region, IP collision, and IPv6 
   });
   assert.equal(v6Leak.ok, false);
   assert.equal(v6Leak.exitCode, 1);
+
+  const stale = await runGate('http://127.0.0.1:7898', {
+    probeFn: async () => ({ ok: true, label: 'stale', ip: '198.51.100.10', observedAt: new Date(Date.now() - 120_000).toISOString() }),
+    ipv6Fn: () => [],
+  });
+  assert.equal(stale.ok, false);
+  assert.match(stale.reasons.join(' '), /过期/);
+
+  const missing = await runGate('', { probeFn: okProbe, ipv6Fn: () => [] });
+  assert.equal(missing.ok, false);
 });
 
 test('testTcp rejects closed local port quickly (Fail-Closed)', async () => {
@@ -256,6 +269,52 @@ test('manifest roundtrip, languageForCountry, computeRiskVerdict, and skill scri
   assert.match(run.stdout, /tunnel/);
   assert.match(run.stdout, /cleanup/);
   assert.match(run.stdout, /killswitch-plan/);
+});
+
+test('credentialed CLI proxy input is rejected without echoing the secret', () => {
+  const secretUrl = 'socks5h://cli-user:cli-secret@example.invalid:1080';
+  for (const cmd of ['gate', 'probe']) {
+    const args = [CLI_PATH, cmd, '--proxy', secretUrl];
+    const run = spawnSync(process.execPath, args, { encoding: 'utf8' });
+    assert.notEqual(run.status, 0, cmd);
+    assert.doesNotMatch(`${run.stdout}\n${run.stderr}`, /cli-secret/);
+  }
+});
+
+test('proxy-file credentials remain usable without appearing in CLI output', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cd-proxy-file-'));
+  const file = path.join(tmp, 'proxy.txt');
+  try {
+    fs.writeFileSync(file, 'socks5h://file-user:file-secret@127.0.0.1:9\n', 'utf8');
+    if (process.platform !== 'win32') fs.chmodSync(file, 0o600);
+    const run = spawnSync(process.execPath, [CLI_PATH, 'run', '--slot', 'default', '--proxy-file', file, '--tool', 'claude', '--strict', '--', '--help'], { encoding: 'utf8' });
+    assert.notEqual(run.status, 0);
+    assert.doesNotMatch(`${run.stdout}\n${run.stderr}`, /file-secret/);
+    assert.doesNotMatch(`${run.stdout}\n${run.stderr}`, /file-user/);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('corrupted account manifest is backed up and never replaced by an empty manifest', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cd-manifest-corrupt-'));
+  const file = path.join(tmp, 'accounts.json');
+  try {
+    fs.writeFileSync(file, '{broken manifest', 'utf8');
+    assert.throws(() => loadManifest(file), /拒绝覆盖原文件/);
+    assert.equal(fs.readFileSync(file, 'utf8'), '{broken manifest');
+    assert.ok(fs.readdirSync(tmp).some((name) => name.startsWith('accounts.json.corrupt-')));
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('vps bootstrap keeps proxy credentials out of argv and avoids curl pipe-to-shell', () => {
+  const sh = fs.readFileSync(path.join(__dirname, '../install/vps-bootstrap.sh'), 'utf8');
+  assert.doesNotMatch(sh, /curl[^\n]*\s-x\s+\"?\$PROXY_URL/);
+  assert.match(sh, /curl -q -4 -fsS --max-time 10 --noproxy "" -K -/);
+  assert.match(sh, /PROXY_URL\"\s*==\s*\*'@'\*/);
+  assert.doesNotMatch(sh, /curl[^\n]*\|\s*(?:ba)?sh\b/);
 });
 
 test('cleanupSlot protects default, previews in dry-run, and reversibly archives on apply', () => {
@@ -382,6 +441,7 @@ test('renderAuditHtml renders dark dashboard and escapes HTML safely', () => {
     nextActions: ['Run harden'],
   });
   assert.match(html, /Claude Defender 安全体检报告/);
+  assert.doesNotMatch(html, /198\.51\.100\.10/);
   assert.match(html, /85/);
   assert.ok(!html.includes('<script>alert(1)</script>'));
   assert.ok(html.includes('&lt;script&gt;alert(1)&lt;/script&gt;'));
@@ -601,8 +661,11 @@ test('socks5-http-bridge tunnels over authenticated SOCKS5H (ATYP=0x03) and HTTP
   const b2 = await httpBridge.listen(0, '127.0.0.1');
   const b3 = await badBridge.listen(0, '127.0.0.1');
 
-  const doConnect = (bridgePort, authority, payload = 'hi') => new Promise((resolve, reject) => {
-    const req = httpMod.request({ host: '127.0.0.1', port: bridgePort, method: 'CONNECT', path: authority });
+  const doConnect = (bridgePort, authority, payload = 'hi', authToken = '') => new Promise((resolve, reject) => {
+    const headers = authToken
+      ? { 'Proxy-Authorization': `Basic ${Buffer.from(`bridge:${authToken}`, 'utf8').toString('base64')}` }
+      : {};
+    const req = httpMod.request({ host: '127.0.0.1', port: bridgePort, method: 'CONNECT', path: authority, headers });
     req.once('error', reject);
     req.once('connect', (res, sock) => {
       if (res.statusCode !== 200) {
@@ -619,25 +682,28 @@ test('socks5-http-bridge tunnels over authenticated SOCKS5H (ATYP=0x03) and HTTP
   });
 
   try {
+    const unauthenticated = await doConnect(b1.port, `api.anthropic.com:${echoPort}`, 'nope');
+    assert.equal(unauthenticated.statusCode, 407);
+
     // SOCKS5H happy path (domain passed via ATYP=0x03, zero local DNS)
-    const r1 = await doConnect(b1.port, `api.anthropic.com:${echoPort}`, 'ping-socks');
+    const r1 = await doConnect(b1.port, `api.anthropic.com:${echoPort}`, 'ping-socks', b1.authToken);
     assert.equal(r1.statusCode, 200);
     assert.equal(r1.body, 'ECHO:ping-socks');
     assert.equal(observedSocksAuth, 'alice:s3cr3t');
     assert.equal(observedSocksDomain, 'api.anthropic.com');
 
     // HTTP CONNECT happy path
-    const r2 = await doConnect(b2.port, `api.anthropic.com:${echoPort}`, 'ping-http');
+    const r2 = await doConnect(b2.port, `api.anthropic.com:${echoPort}`, 'ping-http', b2.authToken);
     assert.equal(r2.statusCode, 200);
     assert.equal(r2.body, 'ECHO:ping-http');
     assert.ok(observedHttpAuth.startsWith('Basic '));
 
     // Fail-Closed on bad credentials -> 502 (never direct)
-    const r3 = await doConnect(b3.port, `api.anthropic.com:${echoPort}`, 'nope');
+    const r3 = await doConnect(b3.port, `api.anthropic.com:${echoPort}`, 'nope', b3.authToken);
     assert.equal(r3.statusCode, 502);
 
     // Blocked IPv6 literal -> 403
-    const r4 = await doConnect(b1.port, '[2606:4700::1]:443', 'nope');
+    const r4 = await doConnect(b1.port, '[2606:4700::1]:443', 'nope', b1.authToken);
     assert.equal(r4.statusCode, 403);
 
     // Non-CONNECT plain HTTP -> 405
@@ -726,6 +792,19 @@ test('vps-exit-audit detects duplicate normalized proxies, B5/B7 settings traps,
   assert.equal(nftGood.issues.length, 0);
 });
 
+test('vps-exit-audit without proxy evidence reports WARN instead of PASS', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'cd-vps-audit-empty-'));
+  try {
+    const run = spawnSync(process.execPath, [AUDIT_PATH, '--json', '--home', home], { encoding: 'utf8' });
+    assert.equal(run.status, 0, run.stderr);
+    const report = JSON.parse(run.stdout);
+    assert.equal(report.verdict, 'WARN');
+    assert.ok(report.findings.some((finding) => finding.code === 'NO_PROXY_EVIDENCE'));
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
 test('workspace-sandbox-guard enforces folder confinement, read-only skills, cross-slot/secret blocking, and Bash escapes', () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cd-sandbox-'));
   try {
@@ -766,8 +845,35 @@ test('workspace-sandbox-guard enforces folder confinement, read-only skills, cro
     assert.equal(evaluateToolCall({ tool_name: 'mcp__playwright__browser_navigate', cwd: workA, tool_input: {} }, policyCwd, ctx).allow, true);
     assert.equal(evaluateToolCall({ tool_name: 'mcp__filesystem__read_file', cwd: workA, tool_input: {} }, policyCwd, ctx).allow, false);
     assert.equal(evaluateToolCall({ tool_name: 'ReadMcpResourceTool', cwd: workA, tool_input: { uri: 'file:///outside/secret' } }, policyCwd, ctx).allow, false);
+    assert.equal(evaluateToolCall({ tool_name: 'ReadMcpResourceTool', cwd: workA, tool_input: { uri: 'https://example.com/resource' } }, { ...policyCwd, trustedMcpTools: ['ReadMcpResourceTool'] }, ctx).allow, true);
     assert.equal(evaluateToolCall({ tool_name: 'WebFetch', cwd: workA, tool_input: { url: 'file:///outside/secret' } }, policyCwd, ctx).allow, false);
     assert.equal(evaluateToolCall({ tool_name: 'WebFetch', cwd: workA, tool_input: { url: 'https://example.com' } }, policyCwd, ctx).allow, true);
+    for (const url of [
+      'http://example.com',
+      'https://localhost',
+      'https://foo.localhost',
+      'https://foo.internal',
+      'https://metadata.google.internal',
+      'https://127.0.0.1',
+      'https://127.1',
+      'https://2130706433',
+      'https://0x7f000001',
+      'https://10.0.0.1',
+      'https://100.64.0.1',
+      'https://169.254.169.254',
+      'https://168.63.129.16',
+      'https://[::1]',
+      'https://[::ffff:127.0.0.1]',
+      'https://[fe80::1]',
+      'https://[fc00::1]',
+    ]) {
+      assert.equal(evaluateToolCall({ tool_name: 'WebFetch', cwd: workA, tool_input: { url } }, policyCwd, ctx).allow, false, url);
+    }
+    const allowlisted = { ...policyCwd, webFetchAllowedHosts: ['api.anthropic.com', '*.claude.ai'], webFetchAllowHttp: true };
+    assert.equal(evaluateToolCall({ tool_name: 'WebFetch', cwd: workA, tool_input: { url: 'https://api.anthropic.com/v1' } }, allowlisted, ctx).allow, true);
+    assert.equal(evaluateToolCall({ tool_name: 'WebFetch', cwd: workA, tool_input: { url: 'https://console.claude.ai' } }, allowlisted, ctx).allow, true);
+    assert.equal(evaluateToolCall({ tool_name: 'WebFetch', cwd: workA, tool_input: { url: 'http://api.anthropic.com' } }, allowlisted, ctx).allow, true);
+    assert.equal(evaluateToolCall({ tool_name: 'WebFetch', cwd: workA, tool_input: { url: 'https://example.com' } }, allowlisted, ctx).allow, false);
     assert.equal(evaluateToolCall({ tool_name: 'FutureFileTool', cwd: workA, tool_input: { file_path: path.join(workA, 'index.js') } }, policyCwd, ctx).allow, false);
 
     // 3. Read-only access to own skills & ~/.agents/skills allowed; Write to skills BLOCKED
@@ -868,6 +974,22 @@ test('v1.4.1 audit hardening: sanitized proxy errors, BOM/corrupted settings pro
     assert.equal(rBad.status, 'error');
     assert.equal(fs.readFileSync(path.join(badDir, 'settings.json'), 'utf8'), '{broken json');
 
+    // Browser profile JSON corruption is backed up and never replaced by an empty object.
+    const badBrowser = path.join(tmp, 'bad-browser');
+    fs.mkdirSync(path.join(badBrowser, 'Default'), { recursive: true });
+    fs.writeFileSync(path.join(badBrowser, 'Local State'), '{broken local state', 'utf8');
+    assert.throws(() => hardenChromeProfileDir(badBrowser), /拒绝覆盖原文件/);
+    assert.equal(fs.readFileSync(path.join(badBrowser, 'Local State'), 'utf8'), '{broken local state');
+    assert.ok(fs.readdirSync(badBrowser).some((name) => name.startsWith('Local State.corrupt-')));
+
+    const badPreferences = path.join(tmp, 'bad-preferences');
+    fs.mkdirSync(path.join(badPreferences, 'Default'), { recursive: true });
+    fs.writeFileSync(path.join(badPreferences, 'Local State'), '{}', 'utf8');
+    fs.writeFileSync(path.join(badPreferences, 'Default', 'Preferences'), '{broken preferences', 'utf8');
+    assert.throws(() => hardenChromeProfileDir(badPreferences), /拒绝覆盖原文件/);
+    assert.equal(fs.readFileSync(path.join(badPreferences, 'Default', 'Preferences'), 'utf8'), '{broken preferences');
+    assert.ok(fs.readdirSync(path.join(badPreferences, 'Default')).some((name) => name.startsWith('Preferences.corrupt-')));
+
     // B4: open isolated browser blocks switching to a different exit without closing first
     const profDir = path.join(tmp, 'profile-2');
     fs.mkdirSync(profDir, { recursive: true });
@@ -891,4 +1013,204 @@ test('skill mirror scripts stay byte-for-byte identical for all companion tools'
     const b = fs.readFileSync(path.resolve(__dirname, '../skills/claude-defender/scripts', name), 'utf8');
     assert.equal(a, b, `Mirror mismatch for ${name}`);
   }
+});
+
+test('WebFetch rejects ambiguous public numbers and internal hosts before DNS', () => {
+  const allowed = (url, policy = {}) => evaluateToolCall({ tool_name: 'WebFetch', tool_input: { url } }, policy).allow;
+  for (const host of ['0x08080808', '134744072', '010.010.010.010', '8.526344', '8.8.8.8.', '240.0.0.1', '255.255.255.255', 'metadata.google.internal..', 'x.local.', 'a..example', 'host.home', 'x.corp', 'x.arpa', 'x.lan', '[::ffff:8.8.8.8]']) {
+    assert.equal(allowed('https://' + host + '/'), false, host);
+  }
+  const scoped = { webFetchAllowedHosts: ['*.example.org'] };
+  assert.equal(allowed('https://example.org', scoped), false);
+  assert.equal(allowed('https://docs.example.org', scoped), true);
+  assert.equal(allowed('https://8.8.8.8/'), true);
+});
+
+test('CONNECT rejects cross-instance credentials, bounds waiting and idle time, and stops children on failure', { timeout: 15000 }, async t => {
+  const { once, EventEmitter } = await import('node:events');
+  const { PassThrough } = await import('node:stream');
+  let resolveDial;
+  const late = new PassThrough();
+  let calls = 0;
+  const dial = async () => (++calls === 1 ? new Promise(resolve => { resolveDial = resolve; }) : new PassThrough());
+  const options = { connectTimeoutMs: 250, idleTimeoutMs: 170, maxConnections: 1 };
+  const bridge = createSocks5HttpBridge('socks5h://127.0.0.1:9', { ...options, dial });
+  const other = createSocks5HttpBridge('socks5h://127.0.0.1:9', { ...options, dial });
+  t.after(() => bridge.close());
+  t.after(() => other.close());
+  await assert.rejects(bridge.listen({ host: '0.0.0.0', port: 0 }), /loopback port/);
+  const bound = await bridge.listen();
+  assert.equal(bound.host, '127.0.0.1');
+  assert.notEqual(bridge.authToken, other.authToken);
+  const connect = async (token = bridge.authToken) => {
+    const client = net.connect(bound.port, '127.0.0.1');
+    t.after(() => client.destroy());
+    const auth = Buffer.from('bridge:' + token).toString('base64');
+    client.write('CONNECT api.example.org:443 HTTP/1.1\r\nHost: api.example.org\r\nProxy-Authorization: Basic ' + auth + '\r\n\r\n');
+    const [data] = await once(client, 'data');
+    return { client, status: Number(data.toString().split(' ')[1]) };
+  };
+  assert.equal((await connect(other.authToken)).status, 407);
+  assert.equal(calls, 0);
+  assert.equal((await connect()).status, 504);
+  resolveDial(late);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(late.destroyed, true);
+  const tunnel = await connect();
+  assert.equal(tunnel.status, 200);
+  const tail = [];
+  tunnel.client.on('data', d => tail.push(d));
+  const closed = once(tunnel.client, 'close');
+  assert.equal((await connect()).status, 503);
+  await closed;
+  assert.equal(tail.length, 0, 'idle shutdown must not inject HTTP into a tunnel');
+  const signals = [];
+  const child = Object.assign(new EventEmitter(), { kill: sig => signals.push(sig) });
+  bridge.attachChild(child);
+  bridge.server.emit('error', Error('simulated listener failure'));
+  assert.ok(signals.length);
+  assert.equal(bridge.server.listening, false);
+});
+
+test('Unexpected listener close terminates only attached children', async t => {
+  const { EventEmitter, once } = await import('node:events');
+  const bridge = createSocks5HttpBridge('socks5h://127.0.0.1:9');
+  t.after(() => bridge.close());
+  await bridge.listen();
+  const killed = [];
+  const child = id => Object.assign(new EventEmitter(), { kill: () => killed.push(id) });
+  const done = child(1);
+  bridge.attachChild(done);
+  done.emit('exit', 0);
+  bridge.attachChild(child(2));
+  const closed = once(bridge.server, 'close');
+  bridge.server.close();
+  await closed;
+  assert.deepEqual(killed, [2]);
+});
+
+
+test('bootstrap validates private file input, uses remote DNS and sends curl config only to stdin', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'defender-shell-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const boot = fs.readFileSync(path.join(__dirname, '../install/vps-bootstrap.sh'), 'utf8');
+  assert.doesNotMatch(boot, /\r/);
+  const bash = process.platform === 'win32' ? (process.env.PATH || '').split(';')
+    .map(d => path.resolve(d, '../bin/bash.exe')).find(file => fs.existsSync(file)) || 'bash' : 'bash';
+  const syntax = spawnSync(bash, ['-n'], { input: boot, cwd: dir, encoding: 'utf8' });
+  if (syntax.error?.code === 'ENOENT' && process.platform === 'win32') return t.skip('Git Bash unavailable');
+  assert.equal(syntax.status, 0, syntax.stderr);
+  // 仅跑参数读取和模拟探测，不执行任何系统装机步骤。
+  const validate = boot.slice(boot.indexOf('set +x'), boot.indexOf('SCRIPT_DIR='));
+  const probe = boot.slice(boot.indexOf('DETECTED_TZ=""'), boot.indexOf('# 2. 防 OOM'));
+  assert.ok(validate.includes('PROXY_FILE') && probe.includes('curl -q'));
+  fs.writeFileSync(path.join(dir, 'proxy.txt'), '# fixture\nsocks5://unit:sentinel@127.0.0.1:1080\n', { mode: 0o600 });
+  const fake = [
+    'stat() { echo 600; }',
+    'ok() { echo "$*"; }', 'warn() { echo "$*"; }', 'die() { exit 11; }',
+    'curl() {',
+    '  [[ "$*" != *sentinel* && "$*" == *"--noproxy"* && "$*" == *"-K -"* ]] || return 1',
+    '  read -r cfg',
+    '  [[ "$cfg" == *socks5h://*@127.0.0.1:1080* ]] || return 1',
+    '  echo \'{"ip":"192.0.2.1"}\'',
+    '}',
+  ].join('\n');
+  const run = (args, script = fake) => spawnSync(bash, ['-s', '--', '--mode', 'isp', ...args],
+    { cwd: dir, input: script + '\n' + validate + '\n' + probe, encoding: 'utf8', timeout: 10000 });
+  const result = run(['--proxy-file', 'proxy.txt']);
+  assert.equal(result.status, 0);
+  assert.match(result.stdout, /出口探测完成/);
+  assert.doesNotMatch(result.stdout + result.stderr, /unit|sentinel|192\.0\.2\.1/);
+  assert.equal(run(['--proxy-file', 'proxy.txt'], fake + '\ncurl() { return 1; }').status, 11);
+  assert.notEqual(run(['--proxy-file', 'proxy.txt'], fake.replace('echo 600', 'echo 644')).status, 0);
+});
+
+test('bridge --exec passes working Basic credentials only in the child environment', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'defender-child-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'proxy');
+  fs.writeFileSync(file, 'socks5h://fixture:sentinel@127.0.0.1:9', { mode: 0o600 });
+  const script = path.join(__dirname, 'socks5-http-bridge.mjs');
+  const child = [
+    'const p = new URL(process.env.HTTPS_PROXY);',
+    'if (p.username !== "bridge" || !/^[a-f0-9]{64}$/.test(p.password) || p.hostname !== "127.0.0.1") process.exit(2);',
+    'if (process.env.DEFENDER_UPSTREAM_PROXY || process.argv.join(" ").includes(p.password)) process.exit(3);',
+    'if (process.env.NO_PROXY.includes("*") || process.env.ALL_PROXY !== process.env.HTTPS_PROXY) process.exit(4);',
+    'process.exit(7);',
+  ].join('\n');
+  const run = spawnSync(process.execPath, [script, '--upstream-file', file, '--exec', '--', process.execPath, '-e', child],
+    { encoding: 'utf8', timeout: 15000, env: { ...process.env, DEFENDER_UPSTREAM_PROXY: 'sentinel', NO_PROXY: '*' } });
+  assert.equal(run.status, 7);
+  assert.doesNotMatch(run.stdout + run.stderr, /sentinel|[0-9a-f]{64}/);
+});
+
+test('gate denies invalid addresses, missing and expired peer evidence, and expiry during peer checks', async () => {
+  const url = 'http://127.0.0.1:7898', peer = 'http://127.0.0.1:7899';
+  const start = Date.now();
+  const good = { ok: true, ip: '203.0.113.11', observedAt: new Date(start).toISOString() };
+  for (const bad of [null, { ...good, ip: 'bad ip' }, { ...good, observedAt: '' }, { ...good, observedAt: new Date(start + 60000).toISOString() }]) {
+    const r = await runGate(url, { peers: [peer], ipv6Fn: () => [], now: () => start, probeFn: async p => p === peer ? bad : good });
+    assert.equal(r.ok, false);
+  }
+  let now = start;
+  const r = await runGate(url, { peers: [peer], ipv6Fn: () => [], now: () => now, probeFn: async p => {
+    if (p === url) return good;
+    now += 61000;
+    return { ...good, ip: '203.0.113.12', observedAt: new Date(now).toISOString() };
+  } });
+  assert.equal(r.ok, false);
+});
+
+test('invalid settings are preserved by the session hook and never echoed by the auditor', t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'defender-json-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const file = path.join(dir, 'settings.json');
+  fs.writeFileSync(file, 'sentinel-proxy-detail{');
+  assert.throws(() => installClaudeSessionHook(dir), /拒绝覆盖/);
+  assert.equal(fs.readFileSync(file, 'utf8'), 'sentinel-proxy-detail{');
+  assert.equal(fs.readdirSync(dir).filter(f => f.startsWith('settings.json.corrupt-')).length, 1);
+  assert.doesNotMatch(JSON.stringify(auditClaudeSlotSettings(dir)), /sentinel/);
+});
+
+test('Guard preserves malformed settings and hook checks hosts without local DNS', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'guard-egress-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const settings = path.join(dir, 'settings.json');
+  const scriptPath = fileURLToPath(new URL('./workspace-sandbox-guard.mjs', import.meta.url));
+  const raw = 'private-sentinel{';
+  fs.writeFileSync(settings, raw);
+  const res = installSandboxHookInSlot(dir, { scriptPath, apply: true });
+  assert.equal(res.status, 'error');
+  assert.doesNotMatch(JSON.stringify(res), /private-sentinel/);
+  assert.equal(fs.readFileSync(settings, 'utf8'), raw);
+  const backup = fs.readdirSync(dir).filter(f => f.startsWith('settings.json.corrupt-'));
+  assert.equal(backup.length, 1);
+  assert.equal(fs.readFileSync(path.join(dir, backup[0]), 'utf8'), raw);
+  const preload = path.join(dir, 'block-dns.cjs');
+  fs.writeFileSync(preload, [
+    "const dns = require('node:dns');",
+    "for (const api of [dns, dns.promises]) for (const k of Object.keys(api)) {",
+    "  if (/^(lookup|resolve|reverse)/.test(k)) api[k] = () => process.exit(91);",
+    "}",
+    "require('node:module').syncBuiltinESMExports();",
+  ].join('\n'));
+  for (const [url, status] of [['https://api.example.org/', 0], ['https://metadata.google.internal/', 2], ['https://127.1/', 2]]) {
+    const result = spawnSync(process.execPath, ['--require', preload, scriptPath, '--hook'], {
+      input: JSON.stringify({ tool_name: 'WebFetch', tool_input: { url }, cwd: dir }),
+      env: { ...process.env, HOME: dir, USERPROFILE: dir, CLAUDE_CONFIG_DIR: dir },
+      encoding: 'utf8', windowsHide: true, timeout: 15000,
+    });
+    assert.equal(result.status, status, url);
+    if (status === 2) assert.equal(JSON.parse(result.stdout).hookSpecificOutput.permissionDecision, 'deny');
+  }
+});
+
+test('Diagnostic output hides endpoints and credentials without changing comparison data', () => {
+  const report = { ip: '192.0.2.9', endpoints: ['socks5h://test:sentinel@203.0.113.8:1080', 'http://[2001:db8::2]:8080'],
+    error: 'Proxy-Authorization: Basic sentinel', success: true };
+  const copy = diagnosticView(report);
+  assert.doesNotMatch(JSON.stringify(copy), /sentinel|192\.0\.2|203\.0\.113|2001:db8/);
+  assert.equal(report.ip, '192.0.2.9');
+  assert.equal(copy.success, true);
+  assert.equal(normalizeProxyKey('invalid-sentinel'), '');
 });

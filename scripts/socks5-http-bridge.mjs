@@ -7,7 +7,7 @@
  *   1. Many clean residential ISP proxies use SOCKS5 with username/password auth,
  *      while Claude Code CLI / Node.js undici throws `UnsupportedProtocol` when given
  *      `HTTPS_PROXY=socks5://...` directly.
- *   2. Passing raw `http://user:pass@ip:port` into child process env vars exposes
+ *   2. Passing a credentialed proxy into child process env vars exposes
  *      proxy credentials to subprocesses, logs, and crash dumps.
  *   3. Resolving DNS on a datacenter VPS leaks datacenter location/DNS; this bridge
  *      passes domain names straight to the upstream residential proxy (HTTP CONNECT
@@ -23,22 +23,49 @@
  *
  * Usage:
  *   # Standalone daemon on fixed port
- *   node scripts/socks5-http-bridge.mjs --upstream socks5h://user:pass@198.51.100.10:17301 --port 18080
+ *   node scripts/socks5-http-bridge.mjs --upstream-file ~/.claude-defender/slot-default.proxy --port 18080
  *
  *   # Read upstream URL from 0600 file (keeps secrets out of process args / history)
  *   node scripts/socks5-http-bridge.mjs --upstream-file ~/.claude-defender/slot-default.proxy --port 18080
  *
  *   # Ephemeral wrapper mode: spin up 127.0.0.1:0 bridge, run command cleanly, tear down on exit
- *   DEFENDER_UPSTREAM_PROXY="socks5h://user:pass@198.51.100.10:17301" \
- *     node scripts/socks5-http-bridge.mjs --exec -- claude login
+ *   node scripts/socks5-http-bridge.mjs --upstream-file ~/.claude-defender/slot-default.proxy --exec -- claude login
  */
 
 import net from 'node:net';
 import http from 'node:http';
+import https from 'node:https';
+import os from 'node:os';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+
+// 可执行程序直接启动。仅批处理入口需要 cmd，禁止二次展开参数。
+export function spawnSafeCommand(bin, args, options = {}) {
+  const opts = { ...options, shell: false };
+  if (process.platform !== 'win32') return spawn(bin, args, opts);
+  let file = bin;
+  if (!path.extname(bin)) {
+    const env = options.env || process.env;
+    const dirs = /[\\/]/.test(bin) ? [''] : String(env.Path || env.PATH || '').split(';').filter(Boolean);
+    outer: for (const dir of dirs) {
+      for (const ext of ['.exe', '.com', '.cmd', '.bat']) {
+        const full = path.resolve(dir.replace(/^"|"$/g, ''), bin + ext);
+        if (fs.statSync(full, { throwIfNoEntry: false })?.isFile()) { file = full; break outer; }
+      }
+    }
+  }
+  if (!/\.(?:cmd|bat)$/i.test(file)) return spawn(file, args, opts);
+  const quote = value => {
+    if (/["%!\r\n\0]/.test(value)) throw Error('Unsafe batch argument. Use the native executable or JS entry point.');
+    return '"' + String(value).replace(/(\\+)$/, '$1$1') + '"';
+  };
+  const line = '"' + [file, ...args].map(quote).join(' ') + '"';
+  const cmd = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'cmd.exe');
+  return spawn(cmd, ['/d', '/v:off', '/s', '/c', line], { ...opts, windowsVerbatimArguments: true });
+}
 
 export const MAIL_PORTS = new Set([25, 465, 587]);
 
@@ -88,11 +115,12 @@ export function parseUpstreamUrl(raw) {
   } catch {
     throw new Error('Invalid upstream proxy URL format');
   }
-  if (!['http:', 'socks5:', 'socks5h:'].includes(u.protocol)) {
-    throw new Error(`Unsupported upstream protocol: ${u.protocol} (use http://, socks5://, or socks5h://)`);
+  if (!['http:', 'https:', 'socks5:', 'socks5h:'].includes(u.protocol)) {
+    throw new Error('Unsupported upstream protocol');
   }
+  if ((u.pathname && u.pathname !== '/') || u.search || u.hash || u.port === '0') throw Error('Invalid upstream URL');
   const host = u.hostname;
-  const port = Number(u.port) || (u.protocol.startsWith('socks') ? 1080 : 80);
+  const port = Number(u.port) || (u.protocol.startsWith('socks') ? 1080 : u.protocol === 'https:' ? 443 : 80);
   if (!host || !Number.isInteger(port) || port < 1 || port > 65535) {
     throw new Error('Invalid upstream proxy host or port');
   }
@@ -104,6 +132,29 @@ export function parseUpstreamUrl(raw) {
     password: decodeURIComponent(u.password || ''),
     masked: `${u.protocol}//${host}:${port}`,
   };
+}
+
+function makeBridgeToken() {
+  return crypto.randomBytes(32).toString('hex');
+}
+
+function proxyAuthValue(token) {
+  return `Basic ${Buffer.from(`bridge:${token}`, 'utf8').toString('base64')}`;
+}
+
+function bridgeAuthUrl(host, port, token) {
+  if (!token) return `http://${host}:${port}`;
+  const u = new URL(`http://${host}:${port}`);
+  u.username = 'bridge';
+  u.password = token;
+  return u.toString().replace(/\/$/, '');
+}
+
+function authMatches(header, token) {
+  if (!token || typeof header !== 'string') return false;
+  const expected = Buffer.from(proxyAuthValue(token));
+  const actual = Buffer.from(header.trim());
+  return expected.length === actual.length && crypto.timingSafeEqual(expected, actual);
 }
 
 /**
@@ -155,7 +206,7 @@ function connectViaHttpUpstream(up, targetHost, targetPort, timeoutMs = 15000) {
       const token = Buffer.from(`${up.username}:${up.password}`, 'utf8').toString('base64');
       headers['Proxy-Authorization'] = `Basic ${token}`;
     }
-    const req = http.request({
+    const req = (up.protocol === 'https:' ? https : http).request({
       host: up.host,
       port: up.port,
       method: 'CONNECT',
@@ -335,7 +386,7 @@ function connectViaSocks5Upstream(up, targetHost, targetPort, timeoutMs = 15000)
 
 export function connectThroughUpstream(upstreamUrl, targetHost, targetPort, timeoutMs = 15000) {
   const up = typeof upstreamUrl === 'string' ? parseUpstreamUrl(upstreamUrl) : upstreamUrl;
-  if (up.protocol === 'http:') {
+  if (up.protocol === 'http:' || up.protocol === 'https:') {
     return connectViaHttpUpstream(up, targetHost, targetPort, timeoutMs);
   }
   return connectViaSocks5Upstream(up, targetHost, targetPort, timeoutMs);
@@ -343,15 +394,46 @@ export function connectThroughUpstream(upstreamUrl, targetHost, targetPort, time
 
 export function createSocks5HttpBridge(upstreamUrl, opts = {}) {
   const up = parseUpstreamUrl(upstreamUrl);
-  const timeoutMs = Number(opts.timeoutMs || 15000);
-  const allowPrivate = Boolean(opts.allowPrivate);
-  const dialFn = opts.dial || ((t) => connectThroughUpstream(up, t.host, t.port, timeoutMs));
+  const timeoutMs = Number.isInteger(Number(opts.timeoutMs)) && Number(opts.timeoutMs) > 0 ? Number(opts.timeoutMs) : 15000;
+  const connectTimeoutMs = Number.isInteger(Number(opts.connectTimeoutMs)) && Number(opts.connectTimeoutMs) > 0 ? Number(opts.connectTimeoutMs) : timeoutMs;
+  const idleTimeoutMs = Number.isInteger(Number(opts.idleTimeoutMs)) && Number(opts.idleTimeoutMs) > 0 ? Number(opts.idleTimeoutMs) : 60_000;
+  const maxConnections = Number.isInteger(Number(opts.maxConnections)) && Number(opts.maxConnections) > 0 ? Number(opts.maxConnections) : 64;
+  const allowedHosts = opts.allowedHosts ?? String(process.env.DEFENDER_EGRESS_ALLOWED_HOSTS || '').split(',').map(v => v.trim()).filter(Boolean);
+  if (!Array.isArray(allowedHosts) || allowedHosts.some(v => typeof v !== 'string' || !/^(?:\*\.)?[a-z0-9.-]+$/i.test(v))) throw Error('Invalid allowed hosts');
+  const dialFn = opts.dial || ((t) => connectThroughUpstream(up, t.host, t.port, connectTimeoutMs));
+  const authToken = makeBridgeToken();
 
   const clients = new Set();
+  const activeTunnels = new Set();
+  const attachedChildren = new Set();
+  let expectedClose = false, failed = false;
+  const killChild = child => {
+    if (child.exitCode != null || child.signalCode != null) return;
+    if (process.platform === 'win32' && child.pid) {
+      const taskkill = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'taskkill.exe');
+      const result = spawnSync(taskkill, ['/T', '/F', '/PID', String(child.pid)], { windowsHide: true, stdio: 'ignore', timeout: 2000 });
+      if (result.status === 0) return;
+    }
+    try { child.kill('SIGKILL'); } catch { /* 已退出 */ }
+  };
+  const bridgeFailure = (err) => {
+    if (expectedClose || failed) return;
+    failed = true;
+    for (const socket of clients) socket.destroy();
+    if (server.listening) server.close();
+    for (const child of attachedChildren) killChild(child);
+    attachedChildren.clear();
+    try { opts.onFatal?.(err instanceof Error ? err : new Error(String(err || 'bridge-closed'))); } catch { /* ignore */ }
+  };
   const server = http.createServer((_req, res) => {
     res.writeHead(405, { Connection: 'close', 'Content-Type': 'text/plain' });
     res.end('Method Not Allowed: CONNECT only\n');
   });
+  server.maxConnections = maxConnections + 8;
+  server.headersTimeout = connectTimeoutMs;
+  server.setTimeout(connectTimeoutMs);
+  server.on('error', bridgeFailure);
+  server.on('close', () => bridgeFailure(new Error('local bridge closed unexpectedly')));
 
   server.on('connection', (socket) => {
     clients.add(socket);
@@ -360,10 +442,21 @@ export function createSocks5HttpBridge(upstreamUrl, opts = {}) {
   });
 
   server.on('connect', async (req, client, head) => {
-    client.setTimeout(timeoutMs, () => client.destroy());
+    if (expectedClose || failed || activeTunnels.size >= maxConnections) {
+      client.end('HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nRetry-After: 1\r\n\r\n');
+      return;
+    }
+    if (!authMatches(req.headers['proxy-authorization'], authToken)) {
+      client.end('HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm="claude-defender-loopback"\r\nConnection: close\r\n\r\n');
+      return;
+    }
     let target;
     try {
-      target = validateUpstreamTarget(req.url, { allowPrivate });
+      target = validateUpstreamTarget(req.url);
+      if (allowedHosts.length && !allowedHosts.some(entry => {
+        const rule = entry.toLowerCase().replace(/\.$/, '');
+        return rule.startsWith('*.') ? target.host.endsWith(rule.slice(1)) : target.host === rule;
+      })) throw Error('Target not allowed');
     } catch (err) {
       if (!client.destroyed) {
         client.end(`HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n${err.message}\n`);
@@ -372,12 +465,25 @@ export function createSocks5HttpBridge(upstreamUrl, opts = {}) {
     }
     if (client.destroyed) return;
 
+    activeTunnels.add(client);
+    client.once('close', () => activeTunnels.delete(client));
     let upSock;
+    let dialTimer, timedOut = false;
     try {
-      upSock = await dialFn(target);
+      upSock = await new Promise((resolve, reject) => {
+        let settled = false;
+        const finish = (fn, value) => { if (settled) return; settled = true; clearTimeout(dialTimer); fn(value); };
+        dialTimer = setTimeout(() => { timedOut = true; finish(reject, new Error('upstream connect timeout')); }, connectTimeoutMs);
+        Promise.resolve().then(() => dialFn(target)).then((sock) => {
+          if (settled) { try { sock?.destroy?.(); } catch { /* ignore */ } return; }
+          finish(resolve, sock);
+        }, (err) => finish(reject, err));
+      });
     } catch {
+      // An unsuccessful dial no longer occupies a tunnel slot, even if TCP is still closing.
+      activeTunnels.delete(client);
       if (!client.destroyed) {
-        client.end('HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n');
+        client.end('HTTP/1.1 ' + (timedOut ? '504 Gateway Timeout' : '502 Bad Gateway') + '\r\nConnection: close\r\n\r\n');
       }
       return;
     }
@@ -386,7 +492,8 @@ export function createSocks5HttpBridge(upstreamUrl, opts = {}) {
       return;
     }
 
-    client.setTimeout(0);
+    client.setTimeout(idleTimeoutMs, () => client.destroy());
+    upSock.setTimeout?.(idleTimeoutMs, () => upSock.destroy());
     client.once('close', () => { try { upSock.destroy(); } catch { /* ignore */ } });
     upSock.once('close', () => { try { client.destroy(); } catch { /* ignore */ } });
     upSock.on('error', () => { try { client.destroy(); } catch { /* ignore */ } });
@@ -399,24 +506,51 @@ export function createSocks5HttpBridge(upstreamUrl, opts = {}) {
   return {
     server,
     upstream: up,
+    authToken,
+    maxConnections,
+    connectTimeoutMs,
+    idleTimeoutMs,
+    attachChild(child) {
+      if (!child || typeof child.kill !== 'function') return () => {};
+      if (failed || expectedClose) { killChild(child); return () => {}; }
+      attachedChildren.add(child);
+      const remove = () => attachedChildren.delete(child);
+      child.once?.('exit', remove);
+      child.once?.('error', remove);
+      return remove;
+    },
     listen(port = 0, host = '127.0.0.1') {
+      if (failed || expectedClose) return Promise.reject(new Error('Local bridge is closed'));
+      if (!Number.isInteger(port) || port < 0 || port > 65535) return Promise.reject(new Error('Invalid loopback port'));
       if (!['127.0.0.1', 'localhost'].includes(host)) {
         return Promise.reject(new Error(`Bridge must bind to loopback only, got: ${host}`));
       }
       return new Promise((resolve, reject) => {
         server.once('error', reject);
-        server.listen(port, host, () => {
+        server.listen(port, '127.0.0.1', () => {
           server.removeListener('error', reject);
           const addr = server.address();
-          resolve({ host: addr.address, port: addr.port, url: `http://${addr.address}:${addr.port}` });
+          resolve({
+            host: addr.address,
+            port: addr.port,
+            url: `http://${addr.address}:${addr.port}`,
+            authUrl: bridgeAuthUrl(addr.address, addr.port, authToken),
+            authToken,
+          });
         });
       });
     },
     close() {
+      expectedClose = true;
       for (const s of clients) {
         try { s.destroy(); } catch { /* ignore */ }
       }
-      return new Promise((resolve) => server.close(() => resolve()));
+      for (const child of attachedChildren) killChild(child);
+      attachedChildren.clear();
+      return new Promise((resolve) => {
+        if (!server.listening) return resolve();
+        server.close(() => resolve());
+      });
     },
   };
 }
@@ -424,10 +558,15 @@ export function createSocks5HttpBridge(upstreamUrl, opts = {}) {
 function parseCliArgs(argv) {
   const args = {
     upstream: process.env.DEFENDER_UPSTREAM_PROXY || '',
+    upstreamArg: false,
     upstreamFile: '',
+    authFile: '',
     host: '127.0.0.1',
     port: 0,
     timeoutMs: 15000,
+    connectTimeoutMs: 15000,
+    idleTimeoutMs: 60000,
+    maxConnections: 64,
     injectPrivacy: true,
     printPort: false,
     exec: false,
@@ -441,15 +580,19 @@ function parseCliArgs(argv) {
       break;
     }
     if (a === '-h' || a === '--help') args.help = true;
-    else if (a === '--upstream') args.upstream = argv[++i] || '';
+    else if (a === '--upstream') { args.upstream = argv[++i] || ''; args.upstreamArg = true; }
     else if (a === '--upstream-file') args.upstreamFile = argv[++i] || '';
+    else if (a === '--auth-file') args.authFile = argv[++i] || '';
     else if (a === '--host') args.host = argv[++i] || '127.0.0.1';
     else if (a === '--port') args.port = Number(argv[++i] || 0);
     else if (a === '--timeout-ms') args.timeoutMs = Number(argv[++i] || 15000);
+    else if (a === '--connect-timeout-ms') args.connectTimeoutMs = Number(argv[++i] || args.timeoutMs);
+    else if (a === '--idle-timeout-ms') args.idleTimeoutMs = Number(argv[++i] || 60000);
+    else if (a === '--max-connections') args.maxConnections = Number(argv[++i] || 64);
     else if (a === '--no-privacy-env') args.injectPrivacy = false;
     else if (a === '--print-port') args.printPort = true;
     else if (a === '--exec') args.exec = true;
-    else throw new Error(`Unknown option: ${a}`);
+    else throw new Error('Unknown option');
   }
   return args;
 }
@@ -458,16 +601,20 @@ function printHelp() {
   console.log(`Claude Defender · Zero-Dependency SOCKS5H/HTTP Fail-Closed Local Bridge
 
 Usage:
-  node scripts/socks5-http-bridge.mjs --upstream <url> [--port 18080]
+  node scripts/socks5-http-bridge.mjs --upstream <url-without-credentials> [--port 18080]
   node scripts/socks5-http-bridge.mjs --upstream-file <0600-file> [--port 18080]
   DEFENDER_UPSTREAM_PROXY="<url>" node scripts/socks5-http-bridge.mjs --exec -- <command> [args...]
 
 Options:
-  --upstream <url>       Upstream proxy URL (http://, socks5://, or socks5h:// with optional user:pass)
+  --upstream <url>       Upstream proxy URL without credentials
   --upstream-file <path> Read upstream URL from first non-comment line of a private 0600 file
   --port <num>           Local loopback port to bind (default: 0 = ephemeral in --exec mode, 18080 in daemon)
   --host <addr>          Loopback bind host (default: 127.0.0.1)
   --timeout-ms <ms>      Upstream dial timeout in ms (default: 15000)
+  --connect-timeout-ms <ms>  Local/upstream connection timeout (default: 15000)
+  --idle-timeout-ms <ms>     Tunnel idle timeout (default: 60000)
+  --max-connections <num>    Maximum concurrent tunnels (default: 64)
+  --auth-file <file>     Write the daemon token to a new private file (Basic username bridge)
   --print-port           Print only the bound local HTTP URL (http://127.0.0.1:<port>) to stdout
   --exec                 Start ephemeral bridge, run command after -- with HTTP_PROXY/HTTPS_PROXY, then exit
   --no-privacy-env       Do not inject DISABLE_TELEMETRY / DISABLE_ERROR_REPORTING / DISABLE_BUG_COMMAND
@@ -481,17 +628,31 @@ async function main() {
     process.exit(0);
   }
   let upstream = args.upstream;
-  if (!upstream && args.upstreamFile) {
-    const content = fs.readFileSync(args.upstreamFile, 'utf8');
+  if (args.upstreamFile) {
+    if (args.upstreamArg) throw new Error('--upstream 与 --upstream-file 只能二选一');
+    const file = path.resolve(args.upstreamFile);
+    const stat = fs.lstatSync(file);
+    if (!stat.isFile()) throw new Error('--upstream-file 不是普通文件');
+    if (process.platform !== 'win32' && (stat.mode & 0o077) !== 0) throw new Error('--upstream-file 权限必须为 0600');
+    const content = fs.readFileSync(file, 'utf8');
     const line = content.split(/\r?\n/).map((l) => l.trim()).find((l) => l && !l.startsWith('#'));
     upstream = line || '';
+  } else if (args.upstreamArg) {
+    const parsed = parseUpstreamUrl(upstream);
+    if (parsed.username || parsed.password) throw new Error('含凭据代理不得放在命令行，请写入权限为 0600 的文件后使用 --upstream-file');
   }
   if (!upstream) {
     console.error('[socks5-http-bridge] Missing --upstream, --upstream-file, or DEFENDER_UPSTREAM_PROXY');
     process.exit(2);
   }
 
-  const bridge = createSocks5HttpBridge(upstream, { timeoutMs: args.timeoutMs });
+  let child = null;
+  let fatal = false;
+  const bridge = createSocks5HttpBridge(upstream, {
+    timeoutMs: args.timeoutMs, connectTimeoutMs: args.connectTimeoutMs,
+    idleTimeoutMs: args.idleTimeoutMs, maxConnections: args.maxConnections,
+    onFatal: () => { fatal = true; process.exitCode = 1; },
+  });
   const bindPort = args.exec ? args.port : (args.port || 18080);
   const bound = await bridge.listen(bindPort, args.host);
 
@@ -502,13 +663,14 @@ async function main() {
       process.exit(2);
     }
     const childEnv = { ...process.env };
-    delete childEnv.DEFENDER_UPSTREAM_PROXY;
-    delete childEnv.ALL_PROXY;
-    delete childEnv.all_proxy;
-    childEnv.HTTP_PROXY = bound.url;
-    childEnv.HTTPS_PROXY = bound.url;
-    childEnv.http_proxy = bound.url;
-    childEnv.https_proxy = bound.url;
+    for (const k of Object.keys(childEnv)) {
+      if (/^(?:(?:http|https|all|no)_proxy|DEFENDER_UPSTREAM_PROXY)$/i.test(k)) delete childEnv[k];
+    }
+    childEnv.ALL_PROXY = childEnv.all_proxy = bound.authUrl;
+    childEnv.HTTP_PROXY = bound.authUrl;
+    childEnv.HTTPS_PROXY = bound.authUrl;
+    childEnv.http_proxy = bound.authUrl;
+    childEnv.https_proxy = bound.authUrl;
     childEnv.NO_PROXY = '127.0.0.1,localhost';
     childEnv.no_proxy = '127.0.0.1,localhost';
     if (args.injectPrivacy) {
@@ -516,7 +678,8 @@ async function main() {
     }
 
     const [bin, ...cmdArgs] = args.cmd;
-    const child = spawn(bin, cmdArgs, { stdio: 'inherit', env: childEnv, shell: false });
+    child = spawnSafeCommand(bin, cmdArgs, { stdio: 'inherit', env: childEnv });
+    bridge.attachChild(child);
     const forwardSig = (sig) => {
       try { child.kill(sig); } catch { /* ignore */ }
     };
@@ -530,16 +693,24 @@ async function main() {
     });
     child.once('exit', async (code, signal) => {
       await bridge.close();
-      process.exit(code ?? (signal ? 128 : 0));
+      process.exit(fatal ? 1 : code ?? (signal ? 128 : 0));
     });
     return;
   }
 
+  // 常驻模式通过专用文件交付令牌，不在日志中显示带认证的 URL。
+  const authFile = path.resolve(args.authFile || path.join(os.homedir(), '.claude-defender', 'bridge-' + bound.port + '.token'));
+  fs.mkdirSync(path.dirname(authFile), { recursive: true, mode: 0o700 });
+  fs.writeFileSync(authFile, bound.authToken, { flag: 'wx', mode: 0o600 });
+  const cleanup = () => {
+    try { if (fs.readFileSync(authFile, 'utf8') === bound.authToken) fs.unlinkSync(authFile); } catch { /* already removed */ }
+  };
+  process.once('exit', cleanup);
   if (args.printPort) {
     console.log(bound.url);
   } else {
     console.log(
-      `[socks5-http-bridge] Listening on ${bound.url} -> ${bridge.upstream.masked} (Fail-Closed, IPv4-Only, Remote DNS)`,
+      `[socks5-http-bridge] Listening on ${bound.url} (Fail-Closed, IPv4-Only, Remote DNS)`,
     );
   }
   const shutdown = async () => {

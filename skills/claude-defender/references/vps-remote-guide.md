@@ -40,9 +40,9 @@
 
 ### 2. 解决真实大坑：`socks5://` 导致 Claude CLI 报 `UnsupportedProtocol`
 
-许多高纯净静态住宅 ISP（如 RCN）只提供 **SOCKS5 账密代理**，但实战中直接把 `HTTPS_PROXY=socks5://user:pass@ip:port` 传给 Claude Code CLI 会遇到两大硬伤：
+许多高纯净静态住宅 ISP（如 RCN）只提供 **SOCKS5 账密代理**，但实战中直接把 带凭据的 SOCKS5 地址 传给 Claude Code CLI 会遇到两大硬伤：
 1. **协议不兼容**：Node.js / `undici` 客户端直接解析 `socks5://` 会报 `UnsupportedProtocol` 失败；
-2. **凭据泄露**：把明文 `user:pass` 写进环境变量会暴露给所有子进程、崩溃日志与进程列表。
+2. **凭据泄露**：把明文代理凭据 写进环境变量会暴露给所有子进程、崩溃日志与进程列表。
 
 **标准解法：使用仓库内置的零依赖桥接器 [socks5-http-bridge.mjs](../scripts/socks5-http-bridge.mjs)**：
 - 仅监听 `127.0.0.1:<临时端口>`，对外提供标准 HTTP `CONNECT`（100% 兼容 Claude Code CLI、Codex、curl、Node.js、Python）；
@@ -53,7 +53,7 @@
 ```bash
 # 1. 将某槽位上游代理写入 0600 私有文件（严禁提交 Git）
 mkdir -p ~/.claude-defender && chmod 700 ~/.claude-defender
-printf 'socks5h://user:pass@198.51.100.10:17301\n' > ~/.claude-defender/slot-default.proxy
+printf '%s\n' 'socks5h://<proxy-host>:17301' > ~/.claude-defender/slot-default.proxy
 chmod 600 ~/.claude-defender/slot-default.proxy
 
 # 2. 用临时桥接模式执行登录、查额度或跑任务（退出自动销毁回环端口，零密码残留）
@@ -61,10 +61,10 @@ node scripts/socks5-http-bridge.mjs \
   --upstream-file ~/.claude-defender/slot-default.proxy \
   --exec -- claude login
 
-# 3. 或作为某槽位常驻回环 HTTP 代理启动
+# 3. 常驻模式的 Basic 用户名为 bridge。客户端从专用文件读取临时令牌作为密码。
 node scripts/socks5-http-bridge.mjs \
   --upstream-file ~/.claude-defender/slot-default.proxy \
-  --port 18081
+  --port 18081 --auth-file ~/.claude-defender/bridge-18081.token
 ```
 
 ---
@@ -118,7 +118,7 @@ cd claude-defender
 # 预演检查（零修改）
 sudo bash install/vps-bootstrap.sh \
   --mode isp \
-  --proxy "socks5h://user:pass@198.51.100.10:17301" \
+  --proxy-file /root/.claude-defender/upstream.proxy \
   --tz America/New_York \
   --swap-gb 8 --force-swap \
   --enable-ufw --harden-ssh \
@@ -136,7 +136,7 @@ sudo bash install/vps-bootstrap.sh \
 ```bash
 # 宿主机基线 + Docker 共存 + settings.json + 多槽位真实出口 IP 一次性验收
 node scripts/vps-exit-audit.mjs \
-  --proxies "socks5h://u1:p1@198.51.100.10:17301,http://u2:p2@198.51.100.11:26872"
+  --proxies-file ~/.claude-defender/proxies.txt
 ```
 
 **全部通过才允许开始登号**：

@@ -226,6 +226,16 @@ function runCli() {
 
   const manifest = readJsonSafe(manifestPath);
   const loopNode = readJsonSafe(loopNodePath);
+  if (opts.apply) {
+    for (const [file, data, key] of [[manifestPath, manifest, 'slots'], [loopNodePath, loopNode, 'executors']]) {
+      if (!fs.existsSync(file)) continue;
+      if (!data || typeof data !== 'object' || Array.isArray(data) || !data[key] ||
+          typeof data[key] !== 'object' || Array.isArray(data[key])) {
+        fs.copyFileSync(file, file + '.corrupt-' + Date.now(), fs.constants.COPYFILE_EXCL);
+        throw Error('配置无效，已备份并拒绝覆盖');
+      }
+    }
+  }
 
   const slotSet = new Set();
   for (const k of Object.keys(loopNode?.executors?.claude?.slotProxies || {})) slotSet.add(k);
@@ -293,7 +303,7 @@ function runCli() {
         slots.map((s) => [
           s,
           {
-            ...(manifest?.slots?.[s] || {}),
+            ...Object.fromEntries(Object.entries(manifest?.slots?.[s] || {}).filter(([key]) => !['proxyFile', 'proxyLabel'].includes(key))),
             proxy: `http://127.0.0.1:${plan.desired[s]}`,
             port: plan.desired[s],
             tier: tierInfo[s].label,

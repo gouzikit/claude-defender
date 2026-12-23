@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * claude-defender.mjs — Zero-dependency multi-account isolation & anti-ban CLI
+ * claude-defender.mjs — Zero-dependency multi-account isolation and egress safety CLI
  * Cross-platform: Windows / macOS / Linux (Node.js 18+)
  *
  * Subcommands:
@@ -71,8 +71,22 @@ const IANA_TO_WIN_TZ = Object.freeze({
   'Australia/Sydney': 'AUS Eastern Standard Time',
 });
 
+// Apply only at the reporting boundary. The gate compares the original addresses.
+export function diagnosticView(value) {
+  return JSON.parse(JSON.stringify(value, (key, v) => {
+    if (/^(?:password|token|secret|authorization|proxy-authorization)$/i.test(key)) return '[redacted]';
+    if (typeof v !== 'string') return v;
+    if ((key === 'ip' || key === 'prefix') && v) return '[ip]';
+    return v.replace(/((?:https?|socks5h?):\/\/)[^\s/?#]*@/gi, '$1***@')
+      .replace(/((?:proxy-)?authorization\s*:\s*)[^\r\n]*/gi, '$1[redacted]')
+      .replace(/\b[0-9a-f]{64}\b/gi, '[redacted]')
+      .replace(/[a-f\d:.]+/gi, part => part.includes(':') && net.isIPv6(part) ? '[ip]' : part)
+      .replace(/\b(?:\d{1,3}\.){3}\d{1,3}\b/g, ip => ip === '127.0.0.1' ? ip : '[ip]');
+  }));
+}
+
 function die(msg, code = 1) {
-  console.error(`[claude-defender] ${msg}`);
+  console.error(`[claude-defender] ${diagnosticView(String(msg))}`);
   process.exit(code);
 }
 
@@ -87,7 +101,7 @@ export function readJsonSafe(file, fallback = null) {
 export function writeJsonAtomic(file, obj, pretty = false) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
   const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(obj, null, pretty ? 2 : 0) + (pretty ? '\n' : ''), 'utf8');
+  fs.writeFileSync(tmp, JSON.stringify(obj, null, pretty ? 2 : 0) + (pretty ? '\n' : ''), { flag: 'wx', mode: 0o600 });
   fs.renameSync(tmp, file);
   if (process.platform !== 'win32') {
     try { fs.chmodSync(file, 0o600); } catch { /* ignore */ }
@@ -119,7 +133,7 @@ export function getPublicIpv6List() {
   return Object.entries(os.networkInterfaces()).flatMap(([name, list]) =>
     (list || [])
       .filter((a) => a.family === 'IPv6' && !a.internal && !a.address.startsWith('fe80:') && !a.address.startsWith('fc') && !a.address.startsWith('fd'))
-      .map((a) => ({ iface: name, prefix: `${a.address.slice(0, 12)}...` }))
+      .map((a) => ({ iface: name, prefix: "[ip]" }))
   );
 }
 
@@ -133,6 +147,7 @@ export function parseProxyUrl(proxyUrl) {
   let u;
   try { u = new URL(String(proxyUrl || '').trim()); } catch { return null; }
   if (!['http:', 'https:', 'socks5:', 'socks5h:'].includes(u.protocol) || !u.hostname) return null;
+  if ((u.pathname && u.pathname !== '/') || u.search || u.hash || u.port === '0') return null;
   const port = Number(u.port) || defaultPortFor(u.protocol);
   if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
   const isLoopback = LOOPBACK_HOSTS.has(u.hostname.toLowerCase());
@@ -140,6 +155,54 @@ export function parseProxyUrl(proxyUrl) {
   const hostPart = u.hostname.includes(':') ? `[${u.hostname}]` : u.hostname;
   const label = `${u.protocol.startsWith('socks') ? 'socks5://' : ''}${hostPart}:${port}`;
   return { url: u, protocol: u.protocol, host: u.hostname, port, isLoopback, hasAuth, label };
+}
+
+function maskProxyValue(proxyUrl) {
+  const info = parseProxyUrl(proxyUrl);
+  return info?.label || '<invalid-proxy>';
+}
+
+function readProxyFile(proxyFile) {
+  const lines = readProxyFileLines(proxyFile);
+  return lines[0] || '';
+}
+
+function readProxyFileLines(proxyFile) {
+  const file = path.resolve(String(proxyFile || '').trim());
+  if (!file) throw new Error('代理凭据文件路径为空');
+  const stat = fs.lstatSync(file);
+  if (!stat.isFile()) throw new Error('代理凭据文件不是普通文件');
+  if (process.platform !== 'win32' && (stat.mode & 0o077) !== 0) {
+    throw new Error('代理凭据文件权限必须为 0600');
+  }
+  const lines = fs.readFileSync(file, 'utf8').split(/\r?\n/).map((v) => v.trim()).filter((v) => v && !v.startsWith('#'));
+  if (!lines.length || lines.some((line) => !parseProxyUrl(line))) throw new Error('代理凭据文件内容不是合法代理 URL');
+  return lines;
+}
+
+function readProxyInputs(flags, { multiple = false } = {}) {
+  const proxyFile = String(flags['proxy-file'] || '').trim();
+  const raw = String(flags.proxy || '').trim();
+  if (proxyFile && raw) die('--proxy 与 --proxy-file 只能二选一');
+  if (!proxyFile && !raw) return [];
+  const values = proxyFile ? readProxyFileLines(proxyFile) : raw.split(',').map((s) => s.trim()).filter(Boolean);
+  if (!multiple && values.length !== 1) die('此命令只接受一个代理，请使用单个 --proxy 或单行 --proxy-file');
+  for (const value of values) {
+    const info = parseProxyUrl(value);
+    if (!info) die('请提供合法的代理 URL');
+    if (info.hasAuth && !proxyFile) die('含凭据代理不得放在命令行，请写入权限为 0600 的文件后使用 --proxy-file');
+  }
+  return values;
+}
+
+function proxyFromSlotEntry(entry, manifestPath) {
+  if (entry?.proxyFile) {
+    const file = path.isAbsolute(String(entry.proxyFile))
+      ? entry.proxyFile
+      : path.resolve(path.dirname(manifestPath), String(entry.proxyFile));
+    return readProxyFile(file);
+  }
+  return String(entry?.proxy || '').trim();
 }
 
 export function testTcp(proxyUrl, timeoutMs) {
@@ -319,7 +382,7 @@ function httpsGetViaProxy(proxyUrl, targetUrl, timeoutMs = 10000) {
 
 export async function probeProxy(proxyUrl) {
   const info = parseProxyUrl(proxyUrl);
-  if (!info) return { ok: false, label: String(proxyUrl || ''), error: '代理地址格式无效' };
+  if (!info) return { ok: false, label: '<invalid-proxy>', error: '代理地址格式无效' };
   const tcp = await testTcp(proxyUrl);
   if (!tcp.ok) return { ok: false, label: info.label, error: `离线（${tcp.error}）` };
   const t0 = Date.now();
@@ -345,7 +408,7 @@ export async function probeProxy(proxyUrl) {
       colo = m.colo || '';
     }
   } catch { /* optional trace */ }
-  if (!ip) return { ok: false, label: info.label, latencyMs: Date.now() - t0, error: '无法解析出口 IP（证据不完整）' };
+  if (!net.isIP(ip)) return { ok: false, label: info.label, latencyMs: Date.now() - t0, error: '无法解析出口 IP（证据不完整）' };
   const regionWarn = RESTRICTED_COUNTRIES.has(country) ? `受限地区 ${country}` : '';
   const isIPv6 = net.isIP(ip) === 6;
   const ipv6Warn = isIPv6 ? '远端出口返回了 IPv6，建议启用 scripts/whitelist-ipv4-guard.mjs 锁定白名单 IPv4' : '';
@@ -360,6 +423,7 @@ export async function probeProxy(proxyUrl) {
     timezone,
     colo,
     latencyMs: Date.now() - t0,
+    observedAt: new Date().toISOString(),
     ...(isIPv6 && { isIPv6: true, ipv6Warn }),
     ...(regionWarn && { regionWarn }),
   };
@@ -370,11 +434,17 @@ export async function probeProxy(proxyUrl) {
  * Passes ONLY when proxy TCP is open, real exit IP resolves, country is supported,
  * zero IP collision with peers, and zero public IPv6 leak on host.
  */
-export async function runGate(proxyUrl, { peers = [], requireTzMatch = false, probeFn = probeProxy, ipv6Fn = getPublicIpv6List } = {}) {
+export async function runGate(proxyUrl, { peers = [], requireTzMatch = false, probeFn = probeProxy, ipv6Fn = getPublicIpv6List, maxEvidenceAgeMs = 60_000, now = Date.now } = {}) {
   const localTz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  const proxyLabel = parseProxyUrl(proxyUrl)?.label || '<invalid-proxy>';
   const reasons = [];
   const warnings = [];
   let exitCode = 0;
+
+  if (typeof proxyUrl !== 'string' || !parseProxyUrl(proxyUrl)) {
+    reasons.push('未配置出口代理，拒绝通过证据门禁');
+    return { ok: false, exitCode: 1, target: { ok: false, error: '未配置出口代理' }, peers: [], localTz, ipv6: [], reasons, warnings };
+  }
 
   const ipv6 = ipv6Fn();
   if (ipv6.length > 0) {
@@ -382,10 +452,28 @@ export async function runGate(proxyUrl, { peers = [], requireTzMatch = false, pr
     exitCode = 1;
   }
 
-  const target = await probeFn(proxyUrl);
-  if (!target.ok) {
-    reasons.push(`出口代理 ${target.label || proxyUrl} 未就绪或证据不完整：${target.error}`);
+  const probe = async url => {
+    const label = maskProxyValue(url);
+    if (!parseProxyUrl(url)) return { ok: false, label };
+    try {
+      const data = await probeFn(url);
+      if (data?.ok !== true || !net.isIP(data.ip)) return { ok: false, label, error: '未取得有效出口地址' };
+      return { ...data, label };
+    } catch { return { ok: false, label, error: '出口探测失败' }; }
+  };
+  const fresh = data => {
+    const age = Number(typeof now === 'function' ? now() : now) - Date.parse(data?.observedAt || '');
+    return data?.ok === true && Number.isFinite(age) && Number.isFinite(maxEvidenceAgeMs)
+      && maxEvidenceAgeMs >= 0 && age >= -5000 && age <= maxEvidenceAgeMs;
+  };
+  const target = await probe(proxyUrl);
+  if (!fresh(target)) {
+    reasons.push('出口代理 ' + proxyLabel + ' 缺少有效探测证据或证据已过期');
     return { ok: false, exitCode: 1, target, peers: [], localTz, ipv6, reasons, warnings };
+  }
+  if (net.isIPv6(target.ip)) {
+    reasons.push('探测返回 IPv6，当前要求 IPv4 出口');
+    exitCode = 1;
   }
 
   if (target.regionWarn) {
@@ -403,8 +491,15 @@ export async function runGate(proxyUrl, { peers = [], requireTzMatch = false, pr
     }
   }
 
-  const uniquePeers = [...new Set(peers.filter((p) => p && p !== proxyUrl))];
-  const peerResults = uniquePeers.length ? await Promise.all(uniquePeers.map((u) => probeFn(u))) : [];
+  const uniquePeers = [...new Set(peers)];
+  const peerResults = await Promise.all(uniquePeers.map(probe));
+  const stalePeer = peerResults.find(peer => !fresh(peer));
+  // 对端探测也消耗时间，作出最终决定时必须再次检查。
+  if (!fresh(target)) { reasons.push('当前出口探测证据已过期'); exitCode = 1; }
+  if (stalePeer) {
+    reasons.push(`对端槽位探测证据不新鲜或不完整：${stalePeer?.label || 'unknown'}`);
+    exitCode = 1;
+  }
   const collided = peerResults.filter((p) => p.ok && p.ip && p.ip === target.ip);
   if (collided.length > 0) {
     reasons.push(`严重串号风险：当前代理与 ${collided.map((c) => c.label).join(' / ')} 共用同一个出口 IP (${target.ip})`);
@@ -425,9 +520,17 @@ export async function runGate(proxyUrl, { peers = [], requireTzMatch = false, pr
 
 // ---------------------------------------------------------------- 1. manifest (accounts.json)
 export function loadManifest(manifestFile = defaultManifestPath()) {
-  const data = readJsonSafe(manifestFile, null);
-  if (!data || typeof data !== 'object' || !data.slots || typeof data.slots !== 'object') {
-    return { version: 1, slots: {} };
+  if (!fs.existsSync(manifestFile)) return { version: 1, slots: {} };
+  let data;
+  try {
+    data = JSON.parse(fs.readFileSync(manifestFile, 'utf8').replace(/^\uFEFF/, ''));
+  } catch {
+    const backup = backupCorruptJson(manifestFile, '账号清单');
+    throw new Error(`账号清单 JSON 解析失败，已备份到 ${backup}，拒绝覆盖原文件`);
+  }
+  if (!data || typeof data !== 'object' || Array.isArray(data) || !data.slots || typeof data.slots !== 'object' || Array.isArray(data.slots)) {
+    const backup = backupCorruptJson(manifestFile, '账号清单');
+    throw new Error(`账号清单 JSON 结构无效，已备份到 ${backup}，拒绝覆盖原文件`);
   }
   return { version: 1, slots: { ...data.slots } };
 }
@@ -476,7 +579,7 @@ export function parseProxyLine(rawLine, lineNo = null) {
       password: parts.length >= 4 ? parts.slice(3).join(':') : '',
     };
   }
-  throw new Error(`${locHint}不支持的代理格式（请用 http://账密@IP:端口、socks5://账密@IP:端口 或 IP:端口:账号:密码）`);
+  throw new Error(`${locHint}不支持的代理格式（请在私有代理文件中使用合法的 HTTP 或 SOCKS5 地址）`);
 }
 
 export function allocatePorts(count, startPort = 7898, taken = []) {
@@ -492,7 +595,7 @@ export function allocatePorts(count, startPort = 7898, taken = []) {
 
 export function generateClashScript(text, { startPort = 7898, relayGroup = 'AI前置中转', whitelist = null } = {}) {
   const parsed = String(text || '').split(/\r?\n/).map((l, idx) => parseProxyLine(l, idx + 1)).filter(Boolean);
-  if (!parsed.length) throw new Error('未解析到有效代理行（每行一条：http://账密@IP:端口、socks5://账密@IP:端口 或 IP:端口:账号:密码）');
+  if (!parsed.length) throw new Error('未解析到有效代理行（私有文件每行一个代理地址）');
   const reservedWl = whitelist ? [Number(whitelist.localPort) || 7904, Number(whitelist.rawPort) || 17904] : [];
   const ports = allocatePorts(parsed.length, startPort, reservedWl);
   const pool = parsed.map((p, i) => ({
@@ -763,21 +866,55 @@ export function listBrowserProfileDirs(userDataDir) {
   return dirs.length ? dirs : [path.join(userDataDir, 'Default')];
 }
 
+function backupCorruptJson(file, label) {
+  const backup = `${file}.corrupt-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`;
+  try {
+    fs.copyFileSync(file, backup, fs.constants.COPYFILE_EXCL);
+    if (process.platform !== 'win32') fs.chmodSync(backup, 0o600);
+  } catch (err) {
+    throw new Error(`${label} JSON 解析失败，且无法创建损坏备份（拒绝覆盖）：${err.code || 'backup-failed'}`);
+  }
+  return backup;
+}
+
+function readConfigOrFail(file, label, backupOnError = true) {
+  if (!fs.existsSync(file)) return {};
+  let parsed;
+  try {
+    parsed = JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, ''));
+  } catch {
+    if (!backupOnError) throw Error(label + ' 配置无效，拒绝覆盖');
+    const backup = backupCorruptJson(file, label);
+    throw new Error(`${label} JSON 解析失败，已备份到 ${backup}，拒绝覆盖原文件`);
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    if (!backupOnError) throw Error(label + ' 配置无效，拒绝覆盖');
+    const backup = backupCorruptJson(file, label);
+    throw new Error(`${label} JSON 根对象无效，已备份到 ${backup}，拒绝覆盖原文件`);
+  }
+  return parsed;
+}
+
 export function hardenChromeProfileDir(userDataDir, { acceptLanguages = '', allProfiles = false, backup = false } = {}) {
   const targets = allProfiles ? listBrowserProfileDirs(userDataDir) : [path.join(userDataDir, 'Default')];
   fs.mkdirSync(userDataDir, { recursive: true });
   const lsFile = path.join(userDataDir, 'Local State');
+  const ls = readConfigOrFail(lsFile, 'Chrome Local State');
+  const profileFiles = targets.map((profDir) => {
+    fs.mkdirSync(profDir, { recursive: true });
+    const prFile = path.join(profDir, 'Preferences');
+    return { profDir, prFile, prefs: readConfigOrFail(prFile, `Chrome Preferences (${path.basename(profDir)})`) };
+  });
   if (backup && fs.existsSync(lsFile)) fs.copyFileSync(lsFile, `${lsFile}.bak-${Date.now()}`);
-  const ls = readJsonSafe(lsFile, {}) || {};
+  if (backup) {
+    for (const { prFile } of profileFiles) if (fs.existsSync(prFile)) fs.copyFileSync(prFile, `${prFile}.bak-${Date.now()}`);
+  }
   ls.dns_over_https = { mode: 'secure', templates: DOH_TEMPLATE };
   writeJsonAtomic(lsFile, ls);
 
   const updatedProfiles = [];
-  for (const profDir of targets) {
-    fs.mkdirSync(profDir, { recursive: true });
-    const prFile = path.join(profDir, 'Preferences');
-    if (backup && fs.existsSync(prFile)) fs.copyFileSync(prFile, `${prFile}.bak-${Date.now()}`);
-    const pr = readJsonSafe(prFile, {}) || {};
+  for (const { profDir, prFile, prefs } of profileFiles) {
+    const pr = prefs;
     pr.webrtc = { ...(pr.webrtc || {}), ip_handling_policy: 'disable_non_proxied_udp', multiple_routes_enabled: false };
     pr.net = { ...(pr.net || {}), network_prediction_options: 2 };
     pr.dns_prefetching = { ...(pr.dns_prefetching || {}), enabled: false };
@@ -836,19 +973,9 @@ export function discoverClaudeSlots(homeDir = os.homedir()) {
 
 export function hardenClaudeSettings(dir, dryRun = false) {
   const file = path.join(dir, 'settings.json');
-  let prev = {};
-  if (fs.existsSync(file)) {
-    const raw = fs.readFileSync(file, 'utf8');
-    try {
-      const parsed = JSON.parse(raw.replace(/^\uFEFF/, ''));
-      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-        return { file, status: 'error', error: 'settings.json 根节点不是对象，为防覆盖已跳过' };
-      }
-      prev = parsed;
-    } catch (e) {
-      return { file, status: 'error', error: `settings.json 格式损坏（${e.message}），为防丢失配置已拒绝覆盖` };
-    }
-  }
+  let prev;
+  try { prev = readConfigOrFail(file, 'Claude settings.json', !dryRun); }
+  catch (e) { return { file, status: 'error', error: e.message }; }
   const prevEnv = (prev.env && typeof prev.env === 'object') ? prev.env : {};
   const nextEnv = { ...prevEnv };
   let changed = false;
@@ -1000,11 +1127,14 @@ async function cmdAudit(flags) {
   const probeUrls = [];
   if (flags.ports) {
     for (const raw of String(flags.ports).split(',').map((p) => p.trim()).filter(Boolean)) {
-      probeUrls.push({ slot: raw, url: /^\d+$/.test(raw) ? `http://127.0.0.1:${raw}` : raw });
+      const url = /^\d+$/.test(raw) ? `http://127.0.0.1:${raw}` : raw;
+      if (!parseProxyUrl(url)) die('探测代理 URL 无效');
+      if (parseProxyUrl(url)?.hasAuth) die('含凭据代理不得放在命令行，请使用槽位 proxyFile 或权限为 0600 的文件');
+      probeUrls.push({ slot: raw, url });
     }
   } else if (Object.keys(manifest.slots).length > 0) {
     for (const [slot, cfg] of Object.entries(manifest.slots)) {
-      if (cfg?.proxy) probeUrls.push({ slot, url: cfg.proxy });
+      if (cfg?.proxy || cfg?.proxyFile) probeUrls.push({ slot, url: proxyFromSlotEntry(cfg, manifestPath) });
     }
   }
 
@@ -1016,6 +1146,10 @@ async function cmdAudit(flags) {
       if (r.ok && r.ip) byIp.set(r.ip, [...(byIp.get(r.ip) || []), `${r.slot}(${r.label})`]);
     }
     for (const r of results) {
+      const age = Date.now() - Date.parse(r.observedAt || '');
+      if (r.ok && (!net.isIP(r.ip) || !Number.isFinite(age) || age < -5000 || age > 60000)) {
+        findings.push({ level: 'BLOCK', area: 'proxy-evidence', message: '出口探测证据无效或过期' });
+      }
       if (!r.ok) {
         findings.push({ level: 'BLOCK', area: 'proxy', message: `代理 [${r.slot}] ${r.label} 探测失败：${r.error}` });
       } else {
@@ -1031,11 +1165,14 @@ async function cmdAudit(flags) {
         findings.push({ level: 'BLOCK', area: 'ip-collision', message: `严重串号风险：${list.join(' / ')} 共用同一个出口 IP (${ip})` });
       }
     }
+  } else {
+    findings.push({ level: 'WARN', area: 'proxy-evidence', message: '没有配置可探测的出口代理，审计不返回 PASS' });
+    nextActions.push('配置槽位代理或使用 --ports 传入待探测的代理地址后重新审计');
   }
 
   const summary = computeRiskVerdict(findings);
   const uniqueActions = [...new Set(nextActions)];
-  const report = {
+  const report = diagnosticView({
     verdict: summary.verdict,
     score: summary.score,
     system: { platform: process.platform, timezone: tz, locale, publicIpv6: pubV6, claudeDesktopDetected: desktopInstalled },
@@ -1044,7 +1181,7 @@ async function cmdAudit(flags) {
     proxies: probeReport,
     findings,
     nextActions: uniqueActions,
-  };
+  });
 
   if (asJson) {
     console.log(JSON.stringify(report, null, 2));
@@ -1082,7 +1219,7 @@ async function cmdAudit(flags) {
 
   if (probeReport.length) {
     console.log('\n[4] 独立代理出口 IP & 时区实测');
-    for (const r of probeReport) {
+    for (const r of report.proxies) {
       if (!r.ok) console.log(`  ❌ [${r.slot}] ${r.label} → ${r.error}`);
       else console.log(`  ✅ [${r.slot}] ${r.label} → ${r.country || '??'} · ${r.ip}${r.timezone ? ' · TZ:' + r.timezone : ''}${r.colo ? ' · CF:' + r.colo : ''}${r.org ? ' · ' + r.org : ''} (${r.latencyMs}ms)${r.regionWarn ? ' ⚠ ' + r.regionWarn : ''}`);
     }
@@ -1090,7 +1227,7 @@ async function cmdAudit(flags) {
 
   if (findings.length) {
     console.log('\n[风险项]');
-    for (const f of findings) console.log(`  ${f.level === 'BLOCK' ? '❌' : '⚠'} [${f.area}] ${f.message}`);
+    for (const f of report.findings) console.log(`  ${f.level === 'BLOCK' ? '❌' : '⚠'} [${f.area}] ${f.message}`);
   }
   if (uniqueActions.length) {
     console.log('\n[建议操作]');
@@ -1100,9 +1237,8 @@ async function cmdAudit(flags) {
 }
 
 async function cmdProbe(flags) {
-  const raw = String(flags.proxy || '').trim();
-  if (!raw) die('请提供 --proxy <url1,url2,...>，例如 --proxy http://127.0.0.1:7898,http://127.0.0.1:7901');
-  const urls = raw.split(',').map((s) => s.trim()).filter(Boolean);
+  const urls = readProxyInputs(flags, { multiple: true });
+  if (!urls.length) die('请提供 --proxy <url1,url2,...> 或 --proxy-file <0600文件>');
   const results = await Promise.all(urls.map((u) => probeProxy(u)));
   const localTz = Intl.DateTimeFormat().resolvedOptions().timeZone;
   const byIp = new Map();
@@ -1111,15 +1247,17 @@ async function cmdProbe(flags) {
   }
   const hasDup = [...byIp.values()].some((l) => l.length > 1);
   if (flags.json) {
-    console.log(JSON.stringify({ localTz, hasCollision: hasDup, results }, null, 2));
+    console.log(JSON.stringify(diagnosticView({ localTz, hasCollision: hasDup, results }), null, 2));
     if (hasDup) process.exitCode = 2;
     return;
   }
-  for (const r of results) {
+  for (const original of results) {
+    const r = diagnosticView(original);
     if (!r.ok) {
       console.log(`  ❌ ${r.label} → ${r.error}`);
     } else {
-      const dup = (byIp.get(r.ip) || []).length > 1 ? ` ⚠ 共用 IP (${byIp.get(r.ip).join(' / ')})` : '';
+      const labels = byIp.get(original.ip) || [];
+      const dup = labels.length > 1 ? ` ⚠ 共用 IP (${diagnosticView(labels).join(' / ')})` : '';
       const warn = r.regionWarn ? ` ⚠ ${r.regionWarn}` : '';
       const tzDiff = r.timezone && r.timezone !== localTz ? ` ⚠ 时区偏差(${r.timezone}≠${localTz})` : '';
       console.log(`  ✅ ${r.label} → ${r.country || '??'} · ${r.ip}${r.timezone ? ' · TZ:' + r.timezone : ''}${r.colo ? ' · CF:' + r.colo : ''}${r.org ? ' · ' + r.org : ''} (${r.latencyMs}ms)${dup}${warn}${tzDiff}`);
@@ -1129,10 +1267,15 @@ async function cmdProbe(flags) {
 }
 
 async function cmdGate(flags) {
-  const proxy = String(flags.proxy || '').trim();
-  if (!proxy) die('请提供 --proxy <url>，例如 --proxy http://127.0.0.1:7901');
+  const [proxy] = readProxyInputs(flags);
+  if (!proxy) die('请提供 --proxy <url> 或 --proxy-file <0600文件>');
   const peers = flags.peers ? String(flags.peers).split(',').map((s) => s.trim()).filter(Boolean) : [];
-  const res = await runGate(proxy, { peers, requireTzMatch: Boolean(flags['require-tz-match']) });
+  for (const peer of peers) {
+    const info = parseProxyUrl(peer);
+    if (!info) die('--peers 含有非法代理 URL');
+    if (info.hasAuth) die('含凭据代理不得放在命令行，请把代理写入权限为 0600 的文件并单独探测');
+  }
+  const res = diagnosticView(await runGate(proxy, { peers, requireTzMatch: Boolean(flags['require-tz-match']) }));
   if (flags.json) {
     console.log(JSON.stringify(res, null, 2));
     process.exitCode = res.exitCode;
@@ -1184,21 +1327,38 @@ function cmdSlots(flags, rest) {
   const mf = loadManifest(mfPath);
   if (action === 'list') {
     const entries = Object.entries(mf.slots);
-    if (flags.json) { console.log(JSON.stringify(mf, null, 2)); return; }
+    const publicManifest = {
+      ...mf,
+      slots: Object.fromEntries(entries.map(([slot, cfg]) => [slot, {
+        ...cfg,
+        ...(cfg.proxy ? { proxy: maskProxyValue(cfg.proxy) } : {}),
+        ...(cfg.proxyFile ? { proxyFile: String(cfg.proxyFile) } : {}),
+      }])),
+    };
+    if (flags.json) { console.log(JSON.stringify(publicManifest, null, 2)); return; }
     if (!entries.length) { console.log(`（清单为空：${mfPath}）`); return; }
     console.log(`账号端口清单（${mfPath}）：`);
     for (const [slot, cfg] of entries) {
-      console.log(`  [${slot}] proxy=${cfg.proxy || '-'}${cfg.tz ? '  tz=' + cfg.tz : ''}`);
+      const label = cfg.proxyFile ? (cfg.proxyLabel || `file:${cfg.proxyFile}`) : (cfg.proxy ? maskProxyValue(cfg.proxy) : '-');
+      console.log(`  [${slot}] proxy=${label}${cfg.tz ? '  tz=' + cfg.tz : ''}`);
     }
     return;
   }
   if (action === 'set') {
     const slot = safeSlot(flags.slot);
-    const proxy = String(flags.proxy || '').trim();
-    if (!parseProxyUrl(proxy)) die('请提供合法的 --proxy <url>，例如 http://127.0.0.1:7901');
-    mf.slots[slot] = { proxy, ...(flags.tz ? { tz: String(flags.tz).trim() } : {}) };
+    const proxyFile = String(flags['proxy-file'] || '').trim();
+    const rawProxy = String(flags.proxy || '').trim();
+    if (proxyFile && rawProxy) die('--proxy 与 --proxy-file 只能二选一');
+    if (!proxyFile && !parseProxyUrl(rawProxy)) die('请提供合法的 --proxy <url> 或 --proxy-file <0600文件>');
+    const proxy = proxyFile ? readProxyFile(proxyFile) : rawProxy;
+    const info = parseProxyUrl(proxy);
+    if (info?.hasAuth && !proxyFile) die('含凭据代理不得放在命令行，请写入权限为 0600 的文件后使用 --proxy-file');
+    mf.slots[slot] = {
+      ...(proxyFile ? { proxyFile: path.resolve(proxyFile), proxyLabel: info.label } : { proxy }),
+      ...(flags.tz ? { tz: String(flags.tz).trim() } : {}),
+    };
     saveManifest(mf, mfPath);
-    console.log(`✅ 已绑定账号 [${slot}] → ${proxy}`);
+    console.log(`✅ 已绑定账号 [${slot}] → ${proxyFile ? info.label : maskProxyValue(proxy)}`);
     return;
   }
   if (action === 'remove') {
@@ -1269,11 +1429,20 @@ function resolveEffectiveSlot(flags) {
 function resolveSlotProxyAndPeers(slot, explicitProxy, manifestPath) {
   const mf = loadManifest(manifestPath);
   const entry = mf.slots[slot] || {};
-  const proxy = String(explicitProxy || entry.proxy || '').trim();
+  const explicit = String(explicitProxy || '').trim();
+  const proxy = String(explicit || proxyFromSlotEntry(entry, manifestPath) || '').trim();
   const peers = Object.entries(mf.slots)
-    .filter(([k, v]) => k !== slot && v?.proxy)
-    .map(([, v]) => v.proxy);
+    .filter(([k, v]) => k !== slot && (v?.proxy || v?.proxyFile))
+    .map(([, v]) => proxyFromSlotEntry(v, manifestPath));
   return { proxy, peers, savedTz: entry.tz || '' };
+}
+
+function explicitProxyFromFlags(flags) {
+  const raw = String(flags.proxy || '').trim();
+  const file = String(flags['proxy-file'] || '').trim();
+  if (raw && file) die('--proxy 与 --proxy-file 只能二选一');
+  if (raw && parseProxyUrl(raw)?.hasAuth) die('含凭据代理不得放在命令行，请写入权限为 0600 的文件后使用 --proxy-file');
+  return file ? readProxyFile(file) : raw;
 }
 
 function isProfileLockActive(userDataDir) {
@@ -1311,15 +1480,16 @@ async function cmdBrowser(flags) {
   if (resolved.source !== 'flag' && resolved.source !== 'default') {
     console.log(`[claude-defender] 命中目录绑定 ${resolved.source} → 账号 [${slot}]`);
   }
-  const { proxy, peers, savedTz } = resolveSlotProxyAndPeers(slot, flags.proxy, flags.manifest || defaultManifestPath());
+  const { proxy, peers, savedTz } = resolveSlotProxyAndPeers(slot, explicitProxyFromFlags(flags), flags.manifest || defaultManifestPath());
   const url = String(flags.url || 'https://claude.ai').trim();
   let pInfo = null, detectedTz = String(flags.tz || savedTz || '').trim(), acceptLang = '';
 
+  if (!proxy && (flags.strict || flags['auto-tz'])) die('严格模式缺少出口代理');
   if (proxy) {
     pInfo = parseProxyUrl(proxy);
     if (!pInfo) die('代理地址格式无效');
-    if (pInfo.hasAuth) {
-      die('Chrome --proxy-server 不支持直接带账密：请先用 clash 子命令映射到本地端口，或先启动本地桥接：node scripts/socks5-http-bridge.mjs --upstream-file <0600文件> --port 18081');
+    if (pInfo.hasAuth || pInfo.protocol === 'socks5h:') {
+      die('该代理需要先映射至不含凭据的本机浏览器代理端口，请使用已有的 Clash 槽位');
     }
     if (flags.strict || flags['auto-tz']) {
       const gate = await runGate(proxy, { peers });
@@ -1356,6 +1526,7 @@ async function cmdBrowser(flags) {
     '--no-default-browser-check',
     url,
   ];
+  for (const k of Object.keys(env)) if (/^(?:(?:https?|all|no)_proxy|DEFENDER_UPSTREAM_PROXY)$/i.test(k)) delete env[k];
   const child = spawn(chrome, args, { detached: true, stdio: 'ignore', env });
   child.unref();
   console.log(`✅ 已打开隔离 Chrome 窗口 | 账号: ${slot} | 代理: ${pInfo ? pInfo.label : '未指定'}${detectedTz ? ' | TZ: ' + detectedTz : ''}${acceptLang ? ' | 语言: ' + acceptLang : ''} | 目录: ${userDataDir}`);
@@ -1369,7 +1540,8 @@ async function cmdRun(flags, rest) {
   if (resolved.source !== 'flag' && resolved.source !== 'default') {
     console.log(`[claude-defender] 命中目录绑定 ${resolved.source} → 账号 [${slot}]`);
   }
-  const { proxy, peers, savedTz } = resolveSlotProxyAndPeers(slot, flags.proxy, flags.manifest || defaultManifestPath());
+  const { proxy, peers, savedTz } = resolveSlotProxyAndPeers(slot, explicitProxyFromFlags(flags), flags.manifest || defaultManifestPath());
+  if (proxy && !parseProxyUrl(proxy)) die('代理地址格式无效');
   if (!proxy) die(`账号 [${slot}] 未绑定代理：请传 --proxy <url> 或先用 slots set 写入清单（Fail-Closed 模式）`);
 
   let detectedTz = String(flags.tz || savedTz || '').trim();
@@ -1380,23 +1552,24 @@ async function cmdRun(flags, rest) {
     for (const w of gate.warnings) console.warn(`[claude-defender] ⚠ ${w}`);
   } else {
     const tcp = await testTcp(proxy);
-    if (!tcp.ok) die(`Fail-Closed 拦截：账号 ${slot} 专属代理 ${tcp.label || proxy} 未就绪（${tcp.error}），已拒绝启动以防泄漏 IP`);
+    if (!tcp.ok) die(`Fail-Closed 拦截：账号 ${slot} 专属代理 ${tcp.label || maskProxyValue(proxy)} 未就绪（${tcp.error}），已拒绝启动以防泄漏 IP`);
   }
 
   // 自动桥接 socks5/socks5h 与带账密代理（解决 Claude CLI 报 UnsupportedProtocol，且绝不把代理账密塞进子进程 env！）
   const pInfo = parseProxyUrl(proxy);
   let effectiveProxy = proxy;
   let activeBridge = null;
-  if (pInfo && (pInfo.protocol.startsWith('socks') || pInfo.hasAuth)) {
-    const { createSocks5HttpBridge } = await import('./socks5-http-bridge.mjs');
-    activeBridge = createSocks5HttpBridge(proxy);
+  let fatal = false;
+  const { createSocks5HttpBridge, spawnSafeCommand } = await import('./socks5-http-bridge.mjs');
+  if (pInfo.protocol.startsWith('socks') || pInfo.hasAuth || process.env.DEFENDER_EGRESS_ALLOWED_HOSTS) {
+    activeBridge = createSocks5HttpBridge(proxy, { onFatal: () => { fatal = true; } });
     const bound = await activeBridge.listen(0, '127.0.0.1');
-    effectiveProxy = bound.url;
+    effectiveProxy = bound.authUrl;
   }
 
   const env = { ...process.env };
   for (const k of Object.keys(env)) {
-    if (/^(?:http_proxy|https_proxy|all_proxy|no_proxy|ANTHROPIC_|CLAUDECODE$|CLAUDE_CONFIG_DIR$|CODEX_HOME$|OPENAI_API_KEY$|CODEX_API_KEY$)/i.test(k)) delete env[k];
+    if (/^(?:http_proxy|https_proxy|all_proxy|no_proxy|DEFENDER_UPSTREAM_PROXY$|ANTHROPIC_|CLAUDECODE$|CLAUDE_CONFIG_DIR$|CODEX_HOME$|OPENAI_API_KEY$|CODEX_API_KEY$)/i.test(k)) delete env[k];
   }
   for (const k of ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY']) env[k] = env[k.toLowerCase()] = effectiveProxy;
   env.NO_PROXY = env.no_proxy = 'localhost,127.0.0.1,::1';
@@ -1416,9 +1589,10 @@ async function cmdRun(flags, rest) {
 
   const bin = rest[0] === tool ? rest[0] : tool;
   const args = rest[0] === tool ? rest.slice(1) : rest;
-  const child = spawn(bin, args, { stdio: 'inherit', env, shell: process.platform === 'win32' });
+  const child = spawnSafeCommand(bin, args, { stdio: 'inherit', env });
+  activeBridge?.attachChild(child);
   const closeBridge = async () => { if (activeBridge) { try { await activeBridge.close(); } catch { /* ignore */ } } };
-  child.on('exit', async (code) => { await closeBridge(); process.exit(code ?? 0); });
+  child.on('exit', async (code) => { await closeBridge(); process.exit(fatal ? 1 : code ?? 1); });
   child.on('error', async (e) => { await closeBridge(); die(`启动 ${bin} 失败：${e.message}`); });
 }
 
@@ -1772,6 +1946,7 @@ function openFileInBrowser(filePath) {
 }
 
 export function renderAuditHtml(report) {
+  report = diagnosticView(report);
   const verdict = report.verdict || 'WARN';
   const score = Number(report.score ?? 0);
   const accent = verdict === 'PASS' ? '#10B981' : (verdict === 'WARN' ? '#F59E0B' : '#EF4444');
@@ -1816,7 +1991,7 @@ export function renderAuditHtml(report) {
 
   const findingItems = (report.findings || []).length
     ? report.findings.map((f) => `<li class="finding ${f.level === 'BLOCK' ? 'bad' : 'warn'}"><b>[${escHtml(f.level)} · ${escHtml(f.area)}]</b> ${escHtml(f.message)}</li>`).join('')
-    : '<li class="finding ok"><b>[PASS]</b> 未检测到风险项，当前多账号防封环境状态优秀！</li>';
+    : '<li class="finding ok">本次检查未记录额外风险项。</li>';
 
   const actionItems = (report.nextActions || []).length
     ? `<ul>${report.nextActions.map((a) => `<li>${escHtml(a)}</li>`).join('')}</ul>`
@@ -1901,7 +2076,7 @@ export function renderAuditHtml(report) {
 export function installClaudeSessionHook(dir, { slot = 'default', scriptPath = '', dryRun = false } = {}) {
   const cli = scriptPath || fileURLToPath(import.meta.url);
   const file = path.join(dir, 'settings.json');
-  const prev = readJsonSafe(file, {}) || {};
+  const prev = readConfigOrFail(file, 'Claude settings.json', !dryRun);
   const cmd = `node "${cli}" session-guard --slot ${safeSlot(slot)}`;
   const hooks = (prev.hooks && typeof prev.hooks === 'object') ? { ...prev.hooks } : {};
   const list = Array.isArray(hooks.SessionStart) ? [...hooks.SessionStart] : [];
@@ -1932,7 +2107,7 @@ function cmdInstallHook(flags) {
 function cmdSessionGuard(flags) {
   const slot = safeSlot(flags.slot || 'default');
   const mf = loadManifest(flags.manifest || defaultManifestPath());
-  const expected = mf.slots[slot]?.proxy || '';
+  const expected = proxyFromSlotEntry(mf.slots[slot] || {}, flags.manifest || defaultManifestPath());
   const actual = process.env.HTTPS_PROXY || process.env.https_proxy || process.env.HTTP_PROXY || process.env.http_proxy || '';
   const pubV6 = getPublicIpv6List();
   const issues = [];
@@ -1994,8 +2169,8 @@ function showHelp() {
 用法:
   node claude-defender.mjs wizard           交互式新手一键向导（支持 路线 A 本机 / 路线 B 虚拟机 / 路线 C 海外 VPS）
   node claude-defender.mjs audit            [--ports 7898,7901,...] [--json] [--html [file]] [--open]
-  node claude-defender.mjs probe            --proxy http://127.0.0.1:7898,http://127.0.0.1:7901 [--json]
-  node claude-defender.mjs gate             --proxy http://127.0.0.1:7901 [--peers <urls>] [--require-tz-match] [--json]
+  node claude-defender.mjs probe            --proxy http://127.0.0.1:7898,http://127.0.0.1:7901 [--proxy-file <0600文件>] [--json]
+  node claude-defender.mjs gate             --proxy http://127.0.0.1:7901 [--proxy-file <0600文件>] [--peers <urls>] [--require-tz-match] [--json]
   node claude-defender.mjs clash            --in proxies.txt --out Script.js [--start-port 7898] [--save-manifest]
   node claude-defender.mjs slots            list | set --slot 2 --proxy http://127.0.0.1:7901 [--tz America/New_York] | remove --slot 2
   node claude-defender.mjs shell-init       [--shell pwsh|bash|zsh] [--slots default,2,3] [--apply]
@@ -2003,8 +2178,8 @@ function showHelp() {
   node claude-defender.mjs install-hook     [--accounts default,2] [--dry-run | --apply]
   node claude-defender.mjs session-guard    --slot 2 [--strict]
   node claude-defender.mjs tunnel           --host user@vps [--port 7898] [--ssh-port 22] [--key path] [--slot default] [--save-manifest]
-  node claude-defender.mjs browser          [--slot 2] [--proxy http://127.0.0.1:7901] [--auto-tz] [--strict] [--url https://claude.ai]
-  node claude-defender.mjs run              [--slot 2] [--proxy http://127.0.0.1:7901] [--auto-tz] [--strict] [--tool claude|codex] -- [args...]
+  node claude-defender.mjs browser          [--slot 2] [--proxy http://127.0.0.1:7901|--proxy-file <0600文件>] [--auto-tz] [--strict] [--url https://claude.ai]
+  node claude-defender.mjs run              [--slot 2] [--proxy http://127.0.0.1:7901|--proxy-file <0600文件>] [--auto-tz] [--strict] [--tool claude|codex] -- [args...]
   node claude-defender.mjs cleanup          --slot 2 [--dry-run | --apply] [--allow-default]
   node claude-defender.mjs killswitch-plan  [--os win|mac|linux] [--proxy-port 7898] [--json]
 `);

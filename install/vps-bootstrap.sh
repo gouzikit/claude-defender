@@ -7,14 +7,16 @@
 # 用法示例：
 #   sudo bash install/vps-bootstrap.sh --mode native --enable-ufw --harden-ssh
 #   sudo bash install/vps-bootstrap.sh --mode isp --proxy http://127.0.0.1:7898 --tz America/New_York --enable-ufw
-#   sudo bash install/vps-bootstrap.sh --mode isp --proxy socks5h://user:pass@198.51.100.10:17301 \
+#   sudo bash install/vps-bootstrap.sh --mode isp --proxy-file /root/.claude-defender/upstream.proxy \
 #     --swap-gb 8 --force-swap --harden-ssh --docker-coexist --aux-mem 16G --aux-cpu 500% \
 #     --block-proxy-ips 198.51.100.10,198.51.100.11
 #   sudo bash install/vps-bootstrap.sh --dry-run
+set +x
 set -euo pipefail
 
 MODE="native"
 PROXY_URL=""
+PROXY_FILE=""
 TARGET_TZ=""
 SWAP_GB="4"
 FORCE_SWAP="0"
@@ -33,6 +35,7 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --mode)            MODE="${2:-native}"; shift 2 ;;
     --proxy)           PROXY_URL="${2:-}"; shift 2 ;;
+    --proxy-file)      PROXY_FILE="${2:-}"; shift 2 ;;
     --tz)              TARGET_TZ="${2:-}"; shift 2 ;;
     --swap-gb)         SWAP_GB="${2:-4}"; shift 2 ;;
     --force-swap)      FORCE_SWAP="1"; shift ;;
@@ -50,7 +53,7 @@ while [[ $# -gt 0 ]]; do
       sed -n '2,14p' "$0"
       exit 0
       ;;
-    *) echo "[vps-bootstrap] 未知参数：$1" >&2; exit 1 ;;
+    *) echo "[vps-bootstrap] 未知参数" >&2; exit 1 ;;
   esac
 done
 
@@ -58,9 +61,37 @@ if [[ "$MODE" != "native" && "$MODE" != "isp" ]]; then
   echo "[vps-bootstrap] --mode 仅支持 native 或 isp" >&2
   exit 1
 fi
-if [[ "$MODE" == "isp" && -z "$PROXY_URL" ]]; then
-  echo "[vps-bootstrap] --mode isp 必须同时指定 --proxy <url>（例 http://127.0.0.1:7898 或 socks5h://user:pass@ip:port）" >&2
+if [[ -n "$PROXY_URL" && -n "$PROXY_FILE" ]]; then
+  echo "[vps-bootstrap] --proxy 与 --proxy-file 只能二选一" >&2
   exit 1
+fi
+if [[ -n "$PROXY_FILE" ]]; then
+  if [[ ! -f "$PROXY_FILE" || -L "$PROXY_FILE" ]]; then
+    echo "[vps-bootstrap] 代理凭据文件不存在：${PROXY_FILE}" >&2
+    exit 1
+  fi
+  if [[ "$(stat -c '%a' "$PROXY_FILE" 2>/dev/null || echo invalid)" != "600" ]]; then
+    echo "[vps-bootstrap] 代理凭据文件权限必须为 0600：${PROXY_FILE}" >&2
+    exit 1
+  fi
+  PROXY_URL="$(sed -n '/^[[:space:]]*#/d; /^[[:space:]]*$/d; { s/[[:space:]]*$//; p; q; }' "$PROXY_FILE")"
+fi
+if [[ -z "$PROXY_FILE" && "$PROXY_URL" == *'@'* ]]; then
+  echo "[vps-bootstrap] 代理凭据不得放在命令行或环境变量，请写入权限为 0600 的 --proxy-file" >&2
+  exit 1
+fi
+if [[ "$MODE" == "isp" && -z "$PROXY_URL" ]]; then
+  echo "[vps-bootstrap] --mode isp 必须同时指定 --proxy <url> 或 --proxy-file <0600文件>" >&2
+  exit 1
+fi
+
+if [[ -n "$PROXY_URL" ]]; then
+  if [[ "$MODE" != "isp" || ! "$PROXY_URL" =~ ^(https?|socks5h?)://[^[:space:]]+$ ]]; then
+    echo "[vps-bootstrap] ISP 代理格式或模式错误" >&2
+    exit 1
+  fi
+  # curl 的 socks5 会在本地解析目标，统一交给上游。
+  if [[ "$PROXY_URL" == socks5://* ]]; then PROXY_URL="socks5h:${PROXY_URL#socks5:}"; fi
 fi
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -69,13 +100,17 @@ CLI_PATH="${REPO_ROOT}/scripts/claude-defender.mjs"
 BRIDGE_PATH="${REPO_ROOT}/scripts/socks5-http-bridge.mjs"
 VPS_AUDIT_PATH="${REPO_ROOT}/scripts/vps-exit-audit.mjs"
 TARGET_USER="${SUDO_USER:-${USER:-$(id -un)}}"
-TARGET_HOME="$(eval echo "~${TARGET_USER}")"
-
-MASKED_PROXY=""
-if [[ -n "$PROXY_URL" ]]; then
-  MASKED_PROXY="$(printf '%s' "$PROXY_URL" | sed -E 's#(://)[^/@]+@#\1***@#')"
+TARGET_HOME=""
+if command -v getent >/dev/null 2>&1; then
+  TARGET_HOME="$(getent passwd "$TARGET_USER" | cut -d: -f6)"
+fi
+if [[ -z "$TARGET_HOME" && "$TARGET_USER" == "root" ]]; then TARGET_HOME="/root"; fi
+if [[ -z "$TARGET_HOME" || "$TARGET_HOME" != /* ]]; then
+  echo "[vps-bootstrap] 无法安全解析目标用户家目录：${TARGET_USER}" >&2
+  exit 1
 fi
 
+# 不输出代理地址或探测到的实际地址。
 run_cmd() {
   if [[ "$DRY_RUN" == "1" ]]; then
     echo "  [DRY-RUN] $*"
@@ -93,7 +128,7 @@ echo "============================================================"
 echo "  Claude Defender · 路线 C（海外独立 VPS 生产级一键装配）"
 echo "============================================================"
 echo "  出口模式: ${MODE}  |  目标用户: ${TARGET_USER}  |  SSH端口: ${SSH_PORT}"
-[[ -n "$MASKED_PROXY" ]] && echo "  外挂代理: ${MASKED_PROXY}"
+[[ -n "$PROXY_URL" ]] && echo "  已指定代理"
 [[ "$DOCKER_COEXIST" == "1" ]] && echo "  Docker 共存: 启用（aux.slice 总闸 ${AUX_MEM} / ${AUX_CPU} + 独立 nftables 表）"
 [[ "$DRY_RUN" == "1" ]] && warn "当前处于 --dry-run 预演模式，不会改动系统。"
 
@@ -105,20 +140,26 @@ fi
 # 1. 实测当前出口 IP 质量与自动识别出口时区
 step "1/9 实测 VPS 出口 IP 质量与地区"
 DETECTED_TZ=""
-if command -v curl >/dev/null 2>&1; then
-  CURL_EXTRA=()
+if [[ "$DRY_RUN" != "1" ]] && command -v curl >/dev/null 2>&1; then
   if [[ "$MODE" == "isp" && -n "$PROXY_URL" ]]; then
-    CURL_EXTRA=(-x "$PROXY_URL")
+    # Keep the proxy URL out of argv and process listings. Curl reads this
+    # one-line config from stdin and still resolves the business host remotely
+    # when the URL uses socks5h://.
+    CURL_PROXY_CONFIG="$(printf '%s' "$PROXY_URL" | sed 's/\\/\\\\/g; s/"/\\"/g')"
+    IP_JSON="$(printf 'proxy = "%s"\n' "$CURL_PROXY_CONFIG" | curl -q -4 -fsS --max-time 10 --noproxy "" -K - https://ipinfo.io/json 2>/dev/null || true)"
+  else
+    IP_JSON="$(curl -q -4 -fsS --max-time 10 https://ipinfo.io/json 2>/dev/null || true)"
   fi
-  IP_JSON="$(curl -4 -fsS --max-time 10 "${CURL_EXTRA[@]}" https://ipinfo.io/json 2>/dev/null || true)"
   if [[ -n "$IP_JSON" ]]; then
     IP_ADDR="$(printf '%s' "$IP_JSON" | sed -n 's/.*"ip"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n1)"
     IP_CC="$(printf '%s' "$IP_JSON" | sed -n 's/.*"country"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n1)"
     IP_ORG="$(printf '%s' "$IP_JSON" | sed -n 's/.*"org"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n1)"
     DETECTED_TZ="$(printf '%s' "$IP_JSON" | sed -n 's/.*"timezone"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n1)"
-    ok "实测出口: ${IP_CC:-??} · ${IP_ADDR:-?} · TZ:${DETECTED_TZ:-?} · ${IP_ORG:-?}"
+    if [[ "$MODE" == "isp" && -z "$IP_ADDR" ]]; then die "未取得代理探测证据"; fi
+    ok "出口探测完成"
   else
-    warn "未能即时获取 ipinfo.io（若为 ISP 模式且代理尚未启动属正常现象）"
+    if [[ "$MODE" == "isp" ]]; then die "代理探测失败，停止安装"; fi
+    warn "未能获取出口信息"
   fi
 fi
 
@@ -155,17 +196,22 @@ EOF
   ok "已调大文件描述符上限至 65535（${LIMITS_FILE}）"
 fi
 
-# 3. 安装基础工具与 Node.js 20+
-step "3/9 安装基础研发套件与 Node.js 20+"
+# 3. 安装基础工具与 Node.js 18+
+step "3/9 安装基础研发套件与 Node.js 18+"
 if command -v apt-get >/dev/null 2>&1; then
   run_cmd apt-get update -y
   run_cmd apt-get install -y curl git ca-certificates tmux ufw locales nftables
-  if ! command -v node >/dev/null 2>&1 || (( $(node -v | sed 's/^v//' | cut -d. -f1) < 18 )); then
-    if [[ "$DRY_RUN" == "1" ]]; then
-      echo "  [DRY-RUN] 安装 NodeSource Node.js 20.x"
-    else
-      curl -fsSL https://deb.nodesource.com/setup_20.x | bash -
-      apt-get install -y nodejs
+  if ! command -v node >/dev/null 2>&1 || ! node -e 'process.exit(Number(process.versions.node.split(".")[0]) >= 18 ? 0 : 1)'; then
+    run_cmd apt-get install -y nodejs
+  fi
+  if [[ "$INSTALL_CLAUDE_CLI" == "1" ]] && ! command -v npm >/dev/null 2>&1; then
+    run_cmd apt-get install -y npm
+  fi
+  if [[ "$DRY_RUN" != "1" ]]; then
+    if ! command -v node >/dev/null 2>&1; then die "系统仓库未提供 Node.js，请安装 Node.js 18+ 后重试"; fi
+    NODE_MAJOR="$(node -v | sed 's/^v//' | cut -d. -f1)"
+    if [[ -z "$NODE_MAJOR" || "$NODE_MAJOR" -lt 18 ]]; then
+      die "系统仓库中的 Node.js 版本过旧（需要 18+，当前 v${NODE_MAJOR:-?}），未执行未校验的远程安装脚本"
     fi
   fi
   ok "Node.js / tmux / git / ufw / nftables 就绪"
@@ -265,7 +311,13 @@ EOF
       const p = "/etc/docker/daemon.json";
       let cur = {};
       if (fs.existsSync(p)) {
-        try { cur = JSON.parse(fs.readFileSync(p, "utf8")); } catch { cur = {}; }
+        try {
+          cur = JSON.parse(fs.readFileSync(p, "utf8"));
+          if (!cur || typeof cur !== "object" || Array.isArray(cur)) throw Error();
+        } catch {
+          fs.copyFileSync(p, p + ".corrupt-" + Date.now(), fs.constants.COPYFILE_EXCL);
+          throw Error("Docker daemon.json 无效，拒绝覆盖");
+        }
       }
       cur.ipv6 = false;
       cur["log-driver"] = cur["log-driver"] || "local";
@@ -316,13 +368,18 @@ if [[ "$DRY_RUN" == "1" ]]; then
   echo "  [DRY-RUN] harden + (可选) slots set / socks5-http-bridge 提示 + shell-init --apply"
 else
   if [[ "$MODE" == "isp" && -n "$PROXY_URL" ]]; then
-    if [[ "$PROXY_URL" == socks5://* || "$PROXY_URL" == socks5h://* ]]; then
-      warn "检测到 SOCKS5/SOCKS5H 上游：Claude Code CLI (Node/undici) 直吃 socks5:// 可能报 UnsupportedProtocol！"
-      warn "请使用内置零依赖桥接器：DEFENDER_UPSTREAM_PROXY='<url>' node ${BRIDGE_PATH} --exec -- claude"
-    else
-      sudo -u "$TARGET_USER" node "$CLI_PATH" slots set --slot default --proxy "$PROXY_URL" --tz "$FINAL_TZ"
-      sudo -u "$TARGET_USER" node "$CLI_PATH" shell-init --shell bash --apply
-    fi
+    PROXY_DIR="${TARGET_HOME}/.claude-defender"
+    PROXY_FILE="${PROXY_DIR}/slot-default.proxy"
+    sudo -u "$TARGET_USER" mkdir -p -m 700 -- "$PROXY_DIR"
+    # 以目标用户写私有临时文件，避免 root 重定向跟随用户目录中的链接。
+    TMP_PROXY="$(sudo -u "$TARGET_USER" mktemp -- "$PROXY_DIR/.slot-default.XXXXXXXX")"
+    trap 'sudo -u "$TARGET_USER" rm -f -- "$TMP_PROXY"' EXIT
+    printf '%s\n' "$PROXY_URL" | sudo -u "$TARGET_USER" tee -- "$TMP_PROXY" >/dev/null
+    sudo -u "$TARGET_USER" mv -fT -- "$TMP_PROXY" "$PROXY_FILE"
+    trap - EXIT
+    unset PROXY_URL CURL_PROXY_CONFIG
+    sudo -u "$TARGET_USER" node "$CLI_PATH" slots set --slot default --proxy-file "$PROXY_FILE" --tz "$FINAL_TZ"
+    sudo -u "$TARGET_USER" node "$CLI_PATH" shell-init --shell bash --apply
   fi
   sudo -u "$TARGET_USER" node "$CLI_PATH" harden
   if [[ "$ENABLE_WORKSPACE_SANDBOX" == "1" && -f "${REPO_ROOT}/scripts/workspace-sandbox-guard.mjs" ]]; then
@@ -343,7 +400,7 @@ else
     ok "已安装只读不可篡改工作区沙箱 Hook（/usr/local/lib/claude-defender/workspace-sandbox-guard.mjs，兼容 bwrap）"
   fi
   if [[ "$INSTALL_CLAUDE_CLI" == "1" ]]; then
-    npm install -g @anthropic-ai/claude-code
+    npm install -g --registry=https://registry.npmjs.org/ @anthropic-ai/claude-code
   fi
 fi
 
@@ -352,7 +409,9 @@ step "9/9 运行 VPS 防封体检并生成本地 SSH 保活配置"
 if [[ "$DRY_RUN" != "1" ]]; then
   sudo -u "$TARGET_USER" node "$CLI_PATH" audit || true
   if [[ -f "$VPS_AUDIT_PATH" ]]; then
-    sudo -u "$TARGET_USER" node "$VPS_AUDIT_PATH" || true
+    AUDIT_ARGS=()
+    if [[ "$MODE" == "isp" ]]; then AUDIT_ARGS+=(--proxies-file "$PROXY_FILE"); fi
+    sudo -u "$TARGET_USER" node "$VPS_AUDIT_PATH" "${AUDIT_ARGS[@]}" || true
   fi
 fi
 
@@ -371,6 +430,6 @@ Host claude-vps
   ServerAliveCountMax 3
 EOF
 echo ""
-echo "👉 记住防封铁律：在验证真实住宅出口 IP 与断代理 Fail-Closed 通过前，严禁在 VPS 上登录 Claude / Codex！"
+echo "👉 记住安全检查：在验证真实住宅出口 IP 与断代理 Fail-Closed 通过前，严禁在 VPS 上登录 Claude / Codex！"
 echo "👉 SOCKS5H / 账密住宅代理安全启动示例："
 echo "   node scripts/socks5-http-bridge.mjs --upstream-file ~/.claude-defender/slot-default.proxy --exec -- claude"

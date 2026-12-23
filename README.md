@@ -4,7 +4,7 @@
 
 # 🛡️ Claude Defender
 
-**把 Claude 多账号防封做进一键工具链：覆盖「本机多槽位 / 轻量化虚拟机 / 海外独立 VPS」三大模式，证据门禁 Fail-Closed，全链路零泄露。**
+**多账号独立出口、工作区沙箱与启动前安全检查，适用于本机、虚拟机和独立 VPS。**
 
 交互式新手向导 · 三大模式一键脚本 · 1 账号 1 静态住宅 IP · 证据门禁 Fail-Closed · DNS / WebRTC / QUIC / IPv6 / 遥测全防泄露 · 分级授权
 
@@ -78,7 +78,7 @@
         <li>⚡ <b>零依赖核心 CLI</b>（<code>scripts/claude-defender.mjs</code>）：仅依赖 Node.js 18+ 内置模块，零 <code>npm install</code>，内置体检评分与 HTML 仪表盘、Fail-Closed 门禁、Clash 防泄露脚本生成、<code>SessionStart</code> 哨兵 Hook 与可逆归档清理。</li>
         <li>🛡️ <b>v1.2 混合白名单增强套件</b>（<code>whitelist-ipv4-guard.mjs</code> + <code>sync-tier-whitelist.mjs</code>）：支持双跳 SSH 白名单直连/机场双分支端到端自动优选、本地 DoH Type A 守卫彻底根治远端双栈 IPv6 漂移、以及按套餐（<code>Max 20x &gt; Max 5x &gt; Pro</code>）自动独占白名单端口（见 <a href="skills/claude-defender/references/hybrid-whitelist-and-speed.md">混合架构实战指南</a>）。</li>
         <li>🚀 <b>v1.3 海外 VPS 生产级防封套件</b>（<code>socks5-http-bridge.mjs</code> + <code>vps-exit-audit.mjs</code> + 升级版 <code>vps-bootstrap.sh</code>）：零依赖本地 HTTP 桥接器彻底解决 <code>socks5://</code> 在 Claude CLI 报 <code>UnsupportedProtocol</code> 与账密暴露、远端 DNS 解析零泄露、Docker 辅助共存（<code>aux.slice</code> 资源总闸 + 独立 <code>nftables</code> 表拦截容器访问静态住宅 IP + 挂载审计），以及覆盖登录/查额度/到期清盘的完整实战手册（见 <a href="skills/claude-defender/references/vps-remote-guide.md">VPS 远端防封实战指南</a>）。</li>
-        <li>🔒 <b>v1.5 红队加固工作区目录沙箱</b>（<code>workspace-sandbox-guard.mjs</code>）：全匹配 <code>matcher: "*"</code> + <code>PreSkillShellCommand</code> + <code>onFailure: "block"</code> 的 Fail-Closed 沙箱，支持 <code>trustedMcpTools</code> 白名单、阻断 <code>ReadMcpResourceTool</code> / <code>WebFetch file://</code> / 环境变量展开 / <code>git -C</code> / <code>node -e</code> / 跨槽位与凭据读取，三端统一覆盖本机 CLI、回环（Loop）与远端 VPS（<code>bwrap</code> 只读挂载不可篡改策略）（见 <a href="skills/claude-defender/references/workspace-sandbox-guide.md">工作区沙箱实战指南</a>）。</li>
+        <li>🔒 <b>v1.5.1 红队加固工作区沙箱 &amp; 出站硬化</b>（<code>workspace-sandbox-guard.mjs</code> + <code>socks5-http-bridge.mjs</code>）：全匹配 <code>matcher: "*"</code> + <code>PreSkillShellCommand</code> + <code>onFailure: "block"</code>，支持 <code>trustedMcpTools</code> 白名单、阻断 <code>ReadMcpResourceTool</code>、<code>WebFetch</code> 私网/回环/云元数据/IPv6 SSRF（零本地 DNS 泄露）、环境变量展开、<code>git -C</code>、<code>node -e</code> 与跨槽位凭据读取；本地桥接器新增每实例随机 <code>Proxy-Authorization</code> 鉴权、并发/空闲超时与异常退出联动杀子进程（详见 <a href="SECURITY-HARDENING-1.5.1.md">v1.5.1 安全加固说明</a> 与 <a href="skills/claude-defender/references/workspace-sandbox-guide.md">工作区沙箱指南</a>）。</li>
       </ul>
     </td>
   </tr>
@@ -86,6 +86,32 @@
 
 > [!IMPORTANT]
 > **隐私零残留承诺**：本仓库不含任何硬编码 IP、账号凭据或个人信息。所有本地端口映射清单仅存于用户本机 `~/.claude-defender/accounts.json`（POSIX 自动设为 `0600` 权限）。
+
+---
+
+## ⚡ 新手 3 分钟保姆级 How-To（不用记任何命令）
+
+刚接触多账号隔离、不知道从哪一步下手？按下面 **3 步** 走，最快 3 分钟即可跑通并看到绿灯体检报告：
+
+1. **最省事玩法（让 AI 自己替你配，0 记忆成本）**
+   ```bash
+   npx skills add gouzikit/claude-defender
+   ```
+   装完直接在 Claude Code / Cursor / Codex / Antigravity 里对 AI 说：
+   > **「帮我用 claude-defender 体检当前环境，并按我的需求配置多账号隔离与工作区沙箱」**  
+   AI 会自动先做只读体检，所有改动都先走 `--dry-run` 预演、经你确认再执行。
+
+2. **零安装在线生成配置（30 秒拿到防泄露 Clash 脚本）**  
+   直接打开免安装在线页 👉 **[https://gouzikit.github.io/claude-defender/](https://gouzikit.github.io/claude-defender/)**（纯前端本地计算，不上传任何代理信息），勾选你的隔离路线、粘贴端口规划，一键导出 Clash Verge Rev / Mihomo 防 DNS/IPv6 泄露扩展脚本。
+
+3. **登号前跑一遍可视化体检（绿灯全过再启动）**
+   ```bash
+   # 生成暗色 HTML 安全评分报告并自动在浏览器打开（100% 只读，不改任何配置）
+   node scripts/claude-defender.mjs audit --ports 7898,7901 --html --open
+
+   # 可选：为本机所有 ~/.claude* 槽位装上工作区目录沙箱（防止 AI 越界乱翻目录）
+   node scripts/workspace-sandbox-guard.mjs install --apply
+   ```
 
 ---
 
@@ -131,6 +157,8 @@ cd claude-defender
 node scripts/claude-defender.mjs wizard
 ```
 
+阶段一安全边界和文件凭据用法见 [SECURITY-HARDENING-1.5.1.md](SECURITY-HARDENING-1.5.1.md)。
+
 向导会自动做完只读体检，让你选择 `1 / 2 / 3` 对应模式，按提示粘贴代理或选定参数即可全自动生成配置与快捷命令。
 
 ---
@@ -140,11 +168,11 @@ node scripts/claude-defender.mjs wizard
 > 适用：主力开发机，**1 账号 = 1 独立本地端口 = 1 静态住宅 ISP + 1 独立 Chrome 目录 + 1 独立 `~/.claude-N`**。
 
 #### 第 1 步：准备你的静态住宅 ISP 列表（可选）
-直接复制示例文件 `cp examples/proxies.example.txt proxies.txt`（每行一条，支持 `http://`、`socks5://`、`IP:端口:账号:密码`，**严禁提交 Git**）：
+直接复制示例文件 `cp examples/proxies.example.txt proxies.txt`（每行一条，凭据只保存在权限受限的本地文件，**严禁提交 Git**）：
 ```text
-http://用户名:密码@198.51.100.10:20001
-http://用户名:密码@198.51.100.11:20002
-socks5://用户名:密码@203.0.113.20:20003
+http://<proxy-host-1>:20001
+http://<proxy-host-2>:20002
+socks5://<proxy-host-3>:20003
 ```
 
 #### 第 2 步：运行一键装配脚本（自动检测环境 + 生成 Clash 脚本 + 关遥测 + 装快捷命令 + 体检）
@@ -243,7 +271,7 @@ sudo bash install/vps-bootstrap.sh --mode native --enable-ufw --harden-ssh --ins
 
 # 情况 2：高配机房 VPS + 外挂静态住宅 ISP + Docker 辅助共存（方案 C：账号走原生隔离，FFmpeg/无头浏览器走 Docker）
 sudo bash install/vps-bootstrap.sh \
-  --mode isp --proxy "socks5h://user:pass@198.51.100.10:17301" \
+  --mode isp --proxy-file /root/.claude-defender/upstream.proxy \
   --tz America/New_York --swap-gb 8 --force-swap \
   --enable-ufw --harden-ssh \
   --docker-coexist --aux-mem 16G --aux-cpu 500% \
@@ -253,7 +281,7 @@ sudo bash install/vps-bootstrap.sh \
 node scripts/socks5-http-bridge.mjs --upstream-file ~/.claude-defender/slot-default.proxy --exec -- claude login
 
 # 情况 4：登号前必跑 VPS 防封 + Docker 挂载防泄露 + 多槽位出口实测（退租前加 --retire-check 清盘）
-node scripts/vps-exit-audit.mjs --proxies "socks5h://u1:p1@198.51.100.10:17301,http://u2:p2@198.51.100.11:26872"
+node scripts/vps-exit-audit.mjs --proxies-file ~/.claude-defender/proxies.txt
 ```
 
 脚本与配套工具会自动帮你堵死 VPS 远端实战最容易踩的 8 个坑：

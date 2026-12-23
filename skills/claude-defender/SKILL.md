@@ -82,7 +82,7 @@ node scripts/claude-defender.mjs audit --ports 7898,7901,7902,7903 --html --open
   - Docker 轻量多开：`bash install/docker/docker-launch.sh --slot 2 --proxy http://host.docker.internal:7901`（Windows 用 `install\docker\docker-launch.ps1`）
 - **路线 C（海外独立 VPS 一键装配 / SOCKS5H 桥接 / VPS 专项审计 / 无 Clash 隧道）**：
   - 原生住宅 VPS：`sudo bash install/vps-bootstrap.sh --mode native --enable-ufw --harden-ssh`（支持 `--dry-run`）
-  - 云主机外挂住宅 ISP + Docker 辅助共存：`sudo bash install/vps-bootstrap.sh --mode isp --proxy socks5h://user:pass@<ip>:<port> --tz America/New_York --swap-gb 8 --force-swap --enable-ufw --harden-ssh --docker-coexist --block-proxy-ips <ip1,ip2>`
+  - 云主机外挂住宅 ISP + Docker 辅助共存：`sudo bash install/vps-bootstrap.sh --mode isp --proxy-file /root/.claude-defender/upstream.proxy --tz America/New_York --swap-gb 8 --force-swap --enable-ufw --harden-ssh --docker-coexist --block-proxy-ips <ip1,ip2>`
   - SOCKS5/SOCKS5H 本地回环 HTTP 桥接（根治 Claude CLI 报 `UnsupportedProtocol`、零密码进 env、远端 DNS 解析、Fail-Closed）：`node scripts/socks5-http-bridge.mjs --upstream-file ~/.claude-defender/slot-default.proxy --exec -- claude login`
   - 远端 VPS 防封 + Docker 挂载防泄露 + `settings.json` 覆盖检测 + 多槽位出口实测 + 到期清盘体检：`node scripts/vps-exit-audit.mjs --proxies "socks5h://...,http://..."`（退租前加 `--retire-check`）
   - 无 Clash 极简 SSH 隧道：`node scripts/claude-defender.mjs tunnel --host ubuntu@<vps> --port 7898 --slot default --save-manifest`
@@ -94,7 +94,7 @@ node scripts/claude-defender.mjs audit --ports 7898,7901,7902,7903 --html --open
 
 #### 3.1 分步细粒度执行（路线 A 详细命令）
 
-让用户提供自己的静态住宅 ISP 列表（保存在本地临时文件 `proxies.txt`，每行一条，支持 `http://账密@IP:端口`、`socks5://账密@IP:端口`、`IP:端口:账号:密码`，**严禁提交到任何仓库**）：
+让用户提供自己的静态住宅 ISP 列表（保存在权限受限的本地临时文件 `proxies.txt`，每行一条，**严禁提交到任何仓库**）：
 
 ```bash
 node scripts/claude-defender.mjs clash \
