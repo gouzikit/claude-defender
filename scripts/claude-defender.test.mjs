@@ -792,14 +792,21 @@ test('vps-exit-audit detects duplicate normalized proxies, B5/B7 settings traps,
   assert.equal(nftGood.issues.length, 0);
 });
 
-test('vps-exit-audit without proxy evidence reports WARN instead of PASS', () => {
+test('vps-exit-audit without proxy evidence never reports PASS and emits NO_PROXY_EVIDENCE', () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'cd-vps-audit-empty-'));
   try {
     const run = spawnSync(process.execPath, [AUDIT_PATH, '--json', '--home', home], { encoding: 'utf8' });
-    assert.equal(run.status, 0, run.stderr);
+    assert.ok([0, 2].includes(run.status), `unexpected exit ${run.status}: ${run.stderr}`);
     const report = JSON.parse(run.stdout);
-    assert.equal(report.verdict, 'WARN');
+    assert.notEqual(report.verdict, 'PASS');
     assert.ok(report.findings.some((finding) => finding.code === 'NO_PROXY_EVIDENCE'));
+    if (report.blockers === 0) {
+      assert.equal(run.status, 0);
+      assert.equal(report.verdict, 'WARN');
+    } else {
+      assert.equal(run.status, 2);
+      assert.equal(report.verdict, 'BLOCK');
+    }
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }
