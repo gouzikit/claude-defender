@@ -42,6 +42,34 @@ const DOH_SERVERS = [
 
 const DNS_CACHE = new Map();
 const INFLIGHT_DNS = new Map();
+const LOG_FILE = path.join(os.homedir(), '.claude-defender', 'whitelist-ipv4-guard.log');
+
+function logGuard(level, msg) {
+  const line = `[${new Date().toISOString()}] [${level}] ${msg}\n`;
+  try {
+    fs.mkdirSync(path.dirname(LOG_FILE), { recursive: true });
+    try {
+      const st = fs.statSync(LOG_FILE);
+      if (st.size > 512 * 1024) fs.truncateSync(LOG_FILE, 0);
+    } catch { /* file may not exist yet */ }
+    fs.appendFileSync(LOG_FILE, line, 'utf8');
+  } catch { /* ignore logging failure */ }
+  if (level === 'ERROR') console.error(line.trimEnd());
+}
+
+function safeDestroy(sock) {
+  if (!sock) return;
+  try {
+    if (!sock.destroyed) sock.destroy();
+  } catch { /* ignore */ }
+}
+
+function attachNoopError(sock) {
+  if (!sock || typeof sock.on !== 'function') return;
+  if (sock.listenerCount('error') === 0) {
+    sock.on('error', () => { /* prevent unhandled socket error crash */ });
+  }
+}
 
 function isIPv4(host) {
   return net.isIP(host) === 4;
@@ -62,13 +90,24 @@ function connectUpstream(targetIp, targetPort, timeoutMs = 15000) {
       headers: { Host: `${targetIp}:${targetPort}` },
     });
     const finish = (err, socket, head) => {
-      if (settled) return;
+      if (settled) {
+        if (socket) {
+          attachNoopError(socket);
+          safeDestroy(socket);
+        }
+        return;
+      }
       settled = true;
       clearTimeout(timer);
       if (err) {
         try { req.destroy(); } catch { /* ignore */ }
+        if (socket) {
+          attachNoopError(socket);
+          safeDestroy(socket);
+        }
         reject(err);
       } else {
+        attachNoopError(socket);
         socket.setNoDelay(true);
         socket.setKeepAlive(true, 15000);
         if (head && head.length) socket.unshift(head);
@@ -78,8 +117,9 @@ function connectUpstream(targetIp, targetPort, timeoutMs = 15000) {
     const timer = setTimeout(() => finish(new Error('Upstream CONNECT timeout')), timeoutMs);
     req.once('error', (err) => finish(err));
     req.once('connect', (res, socket, head) => {
+      attachNoopError(socket);
       if (res.statusCode !== 200) {
-        try { socket.destroy(); } catch { /* ignore */ }
+        safeDestroy(socket);
         return finish(new Error(`Upstream rejected CONNECT: HTTP ${res.statusCode}`));
       }
       finish(null, socket, head);
@@ -92,20 +132,26 @@ async function queryDohOverUpstream(doh, hostname, timeoutMs = 10000) {
   const tunnel = await connectUpstream(doh.ip, 443, timeoutMs);
   return new Promise((resolve, reject) => {
     let settled = false;
+    let req = null;
+    let tlsSock = null;
     const finish = (err, data) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
       if (err) {
         try { req?.destroy(); } catch { /* ignore */ }
-        try { tunnel.destroy(); } catch { /* ignore */ }
+        safeDestroy(tlsSock);
+        safeDestroy(tunnel);
         reject(err);
       } else {
+        safeDestroy(tlsSock);
+        safeDestroy(tunnel);
         resolve(data);
       }
     };
+    tunnel.on('error', (e) => finish(e));
     const timer = setTimeout(() => finish(new Error('DoH query timeout')), timeoutMs);
-    const req = https.request(
+    req = https.request(
       {
         host: doh.servername,
         port: 443,
@@ -117,8 +163,11 @@ async function queryDohOverUpstream(doh, hostname, timeoutMs = 10000) {
           'User-Agent': 'curl/8.7.1',
           Connection: 'close',
         },
-        createConnection: () =>
-          tls.connect({ socket: tunnel, servername: doh.servername, ALPNProtocols: ['http/1.1'] }),
+        createConnection: () => {
+          tlsSock = tls.connect({ socket: tunnel, servername: doh.servername, ALPNProtocols: ['http/1.1'] });
+          tlsSock.on('error', (e) => finish(e));
+          return tlsSock;
+        },
       },
       (res) => {
         const chunks = [];
@@ -210,20 +259,25 @@ function parseAuthority(authority, defaultPort = 443) {
 }
 
 function pipeBidirectional(a, b) {
+  if (a.destroyed || b.destroyed) {
+    safeDestroy(a);
+    safeDestroy(b);
+    return;
+  }
   a.setNoDelay(true);
   b.setNoDelay(true);
   a.setKeepAlive(true, 15000);
   b.setKeepAlive(true, 15000);
-  a.pipe(b);
-  b.pipe(a);
   const closeBoth = () => {
-    try { a.destroy(); } catch { /* ignore */ }
-    try { b.destroy(); } catch { /* ignore */ }
+    safeDestroy(a);
+    safeDestroy(b);
   };
-  a.once('error', closeBoth);
-  b.once('error', closeBoth);
+  a.on('error', closeBoth);
+  b.on('error', closeBoth);
   a.once('close', closeBoth);
   b.once('close', closeBoth);
+  a.pipe(b);
+  b.pipe(a);
 }
 
 function handleHttpSocket(clientSock, initialChunk) {
@@ -240,7 +294,7 @@ function handleHttpSocket(clientSock, initialChunk) {
     const headerEnd = buf.indexOf('\r\n\r\n');
     if (headerEnd === -1) return;
     handled = true;
-    clientSock.removeListener('data', onData);
+    clientSock.removeListener('data', safeOnData);
 
     const headerStr = buf.subarray(0, headerEnd).toString('latin1');
     const rest = buf.subarray(headerEnd + 4);
@@ -259,13 +313,22 @@ function handleHttpSocket(clientSock, initialChunk) {
       }
       try {
         const ipv4 = await resolveIPv4Strict(auth.host);
+        if (clientSock.destroyed) return;
         const upstreamSock = await connectUpstream(ipv4, auth.port);
+        if (clientSock.destroyed) {
+          safeDestroy(upstreamSock);
+          return;
+        }
         clientSock.write(`HTTP/${httpVer} 200 Connection Established\r\n\r\n`);
         if (rest.length) upstreamSock.write(rest);
         pipeBidirectional(clientSock, upstreamSock);
       } catch (err) {
         const status = err?.code === 'IPV6_BLOCKED' ? '403 Forbidden' : '502 Bad Gateway';
-        try { clientSock.end(`HTTP/${httpVer} ${status}\r\nConnection: close\r\n\r\n${err?.message || 'Proxy error'}\n`); } catch { /* ignore */ }
+        try {
+          if (!clientSock.destroyed) {
+            clientSock.end(`HTTP/${httpVer} ${status}\r\nConnection: close\r\n\r\n${err?.message || 'Proxy error'}\n`);
+          }
+        } catch { /* ignore */ }
       }
       return;
     }
@@ -283,17 +346,29 @@ function handleHttpSocket(clientSock, initialChunk) {
 
     try {
       const ipv4 = await resolveIPv4Strict(parsedUrl.hostname);
+      if (clientSock.destroyed) return;
       const upstreamSock = await connectUpstream(ipv4, targetPort);
+      if (clientSock.destroyed) {
+        safeDestroy(upstreamSock);
+        return;
+      }
       upstreamSock.write(rebuiltHead);
       if (rest.length) upstreamSock.write(rest);
       pipeBidirectional(clientSock, upstreamSock);
     } catch (err) {
       const status = err?.code === 'IPV6_BLOCKED' ? '403 Forbidden' : '502 Bad Gateway';
-      try { clientSock.end(`HTTP/${httpVer} ${status}\r\nConnection: close\r\n\r\n${err?.message || 'Proxy error'}\n`); } catch { /* ignore */ }
+      try {
+        if (!clientSock.destroyed) {
+          clientSock.end(`HTTP/${httpVer} ${status}\r\nConnection: close\r\n\r\n${err?.message || 'Proxy error'}\n`);
+        }
+      } catch { /* ignore */ }
     }
   };
-  clientSock.on('data', onData);
-  void onData(Buffer.alloc(0));
+  const safeOnData = (chunk) => {
+    void onData(chunk).catch(() => safeDestroy(clientSock));
+  };
+  clientSock.on('data', safeOnData);
+  safeOnData(Buffer.alloc(0));
 }
 
 function handleSocks5Socket(clientSock, initialChunk) {
@@ -340,26 +415,44 @@ function handleSocks5Socket(clientSock, initialChunk) {
       const port = buf.readUInt16BE(need - 2);
       const rest = buf.subarray(need);
       stage = 'bridged';
-      clientSock.removeListener('data', onData);
+      clientSock.removeListener('data', safeOnData);
       try {
         const ipv4 = await resolveIPv4Strict(host);
+        if (clientSock.destroyed) return;
         const upstreamSock = await connectUpstream(ipv4, port);
+        if (clientSock.destroyed) {
+          safeDestroy(upstreamSock);
+          return;
+        }
         sendSocksReply(0x00);
         if (rest.length) upstreamSock.write(rest);
         pipeBidirectional(clientSock, upstreamSock);
       } catch (err) {
         sendSocksReply(err?.code === 'IPV6_BLOCKED' ? 0x02 : 0x04);
-        clientSock.end();
+        try {
+          if (!clientSock.destroyed) clientSock.end();
+        } catch { /* ignore */ }
       }
     }
   };
-  clientSock.on('data', onData);
-  void onData(Buffer.alloc(0));
+  const safeOnData = (chunk) => {
+    void onData(chunk).catch(() => safeDestroy(clientSock));
+  };
+  clientSock.on('data', safeOnData);
+  safeOnData(Buffer.alloc(0));
 }
+
+process.on('uncaughtException', (err) => {
+  logGuard('ERROR', `uncaughtException: ${err?.stack || err?.message || err}`);
+});
+
+process.on('unhandledRejection', (reason) => {
+  logGuard('ERROR', `unhandledRejection: ${reason?.stack || reason?.message || reason}`);
+});
 
 const server = net.createServer((clientSock) => {
   clientSock.setNoDelay(true);
-  clientSock.once('error', () => { /* ignore */ });
+  clientSock.on('error', () => { /* ignore client reset/broken pipe */ });
   clientSock.once('data', (firstChunk) => {
     if (!firstChunk || !firstChunk.length) return;
     if (firstChunk[0] === 0x05) handleSocks5Socket(clientSock, firstChunk);
@@ -372,7 +465,7 @@ server.on('error', (err) => {
     console.error(`[whitelist-ipv4-guard] ${LISTEN_HOST}:${LISTEN_PORT} already in use; exiting.`);
     process.exit(0);
   }
-  console.error(`[whitelist-ipv4-guard] server error: ${err?.message || err}`);
+  logGuard('ERROR', `server error: ${err?.stack || err?.message || err}`);
   process.exit(1);
 });
 
