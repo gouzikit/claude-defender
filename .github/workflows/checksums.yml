@@ -1,0 +1,44 @@
+name: Update Script Checksums
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'scripts/*.mjs'
+      - 'install/*'
+      - 'skills/claude-defender/scripts/*.mjs'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: update-script-checksums
+  cancel-in-progress: true
+
+jobs:
+  checksums:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Generate CHECKSUMS.sha256 for scripts and installers
+        run: |
+          {
+            echo "# Claude Defender SHA-256 Checksums"
+            echo "# Generated automatically by GitHub Actions for scripts/ and install/ integrity verification."
+            LC_ALL=C sha256sum scripts/*.mjs install/* skills/claude-defender/scripts/*.mjs | sort -k2
+          } > CHECKSUMS.sha256
+
+      - name: Commit CHECKSUMS.sha256 if changed
+        run: |
+          if git diff --quiet CHECKSUMS.sha256 && git ls-files --error-unmatch CHECKSUMS.sha256 >/dev/null 2>&1; then
+            echo "CHECKSUMS.sha256 is already up to date."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add CHECKSUMS.sha256
+          git commit -m "chore(security): update CHECKSUMS.sha256 for scripts and installers"
+          git push
