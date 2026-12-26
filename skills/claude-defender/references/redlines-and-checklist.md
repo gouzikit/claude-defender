@@ -73,3 +73,12 @@
 ### 7. 把多条静态住宅 ISP 串在一条白名单 IP 前面做“叠加净化”
 - **根因（经典反模式）**：服务器只认最终落地 IP，4 个住宅串进 1 个白名单出口等于所有账号退回“多号共一 IP”，且延迟暴增。
 - **解法**：白名单专线与多条静态住宅 ISP 必须**并联独立落地**，用 `scripts/sync-tier-whitelist.mjs` 把白名单端口 `:7904` 分配给最高套餐主力号（如 Max 20x），其余 Pro 号各占独立住宅端口。
+
+### 8. 静态住宅 ISP 切到 `AI前置-最低延迟` 后反而变慢或偶发断流
+- **根因**：`url-test` 仅测到近端 Cloudflare（港/新/日）的延迟，容易挑到去美东/美西住宅跨洋绕路的节点，且定时切换会打断链式长连接。
+- **解法**：`AI前置中转` 务必锁定 **`AI前置-自动故障转移`（`fallback`）**，把 `url-test` 仅留给 `高速冲浪` 分流组。
+
+### 9. 自建美国真家宽 VPS 的 `22` 端口外网不通，但机内 `sshd` 正常监听且无防火墙
+- **根因**：真实民宅宽带上游路由器常直接拦截入站 `22` 端口；且 Ubuntu 24.04 使用 `systemd` `ssh.socket` 激活，仅修改 `sshd_config` 的 `Port` 往往不生效。
+- **解法**：通过面板 noVNC 写入 `/etc/systemd/system/ssh.socket.d/override.conf` 迁至高位 IPv4 端口（如 `22443`），用 **`01-claude-defender.conf`**（利用 First-Match-Wins 压过镜像默认 `10-*` 配置）开启纯密钥认证 + 零 Shell 权限转发用户（`restrict,port-forwarding` + `/usr/sbin/nologin`），详见 [ip-selection-and-audit.md](ip-selection-and-audit.md)。
+

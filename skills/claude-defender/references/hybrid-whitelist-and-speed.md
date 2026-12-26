@@ -67,3 +67,13 @@ Claude 多账号 / 回环 ───┼──► 127.0.0.1:7898 ──► 静态�
 
 - **经验**：在 Clash 规则中将 `github.com` / `githubusercontent.com` / `githubassets.com` 锁定到独立的 `GITHUB-EXIT`（绑定一条干净静态美东住宅 ISP），避免 GitHub 登录和 `git push` 踩上万人骑机场 IP；同时如旧 GitHub 号被封，在主 Chrome 仅精准清理 `github.com` 域 Cookie 即可保留其余日常登录态，再用干净住宅 IP 登录新号。
 - **远程桌面防断连**：在 TUN 模式下务必将 `GameViewer` / `ToDesk` / `SunloginClient` / `AnyDesk` / `rustdesk` 设为 `PROCESS-NAME,...,DIRECT`，防止代理规则接管远控流量导致黑屏断线。
+
+### 坑 5：给静态住宅 ISP 选前置切到 `url-test`（最低延迟），结果反而变慢 3 倍！
+
+- **实测现象**：把 `AI前置中转` 从 `AI前置-自动故障转移`（`fallback`）切到 `AI前置-最低延迟`（`url-test`）后，原本 3 秒内完成的双源美东住宅探针突然暴涨到 9.5 秒甚至偶发断流。
+- **根因**：`url-test` 测的是机场节点到**近端 Cloudflare（港/新/日）**的 RTT，很容易选出一个「到香港 20ms、但跨太平洋去美东住宅绕路严重」的节点；而且每次 `interval` 测速抖动都会把正在跑的链式长连接切去另一个前置节点，直接引发 Claude Code SSE 流式 `ECONNRESET`。
+- **标准解法**：
+  - 静态住宅 ISP 与真家宽 SSH 的前置中转**固定选 `AI前置-自动故障转移`（`fallback`）**，按「美西/美国优质中继 → 日本中继 → 港 BGP/新加坡」排序，只在当前首选节点故障时才无缝切备；
+  - `url-test` 仅留给不绑固定落地 IP 的 `高速冲浪`（YouTube / 下载 / npm）使用；
+  - 对于原生美国家宽单跳 SSH 落地（无跨境优化回程），在 `US白名单-自动优选` 中将 `Relay`（走 `AI前置-自动故障转移`）排第一位、`Direct` 排第二位，实测冷建连即可稳定在 ~1.8s 内。
+

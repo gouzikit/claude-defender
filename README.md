@@ -79,6 +79,7 @@
         <li>🛡️ <b>v1.2 混合白名单增强套件</b>（<code>whitelist-ipv4-guard.mjs</code> + <code>sync-tier-whitelist.mjs</code>）：支持双跳 SSH 白名单直连/机场双分支端到端自动优选、本地 DoH Type A 守卫彻底根治远端双栈 IPv6 漂移、以及按套餐（<code>Max 20x &gt; Max 5x &gt; Pro</code>）自动独占白名单端口（见 <a href="skills/claude-defender/references/hybrid-whitelist-and-speed.md">混合架构实战指南</a>）。</li>
         <li>🚀 <b>v1.3 海外 VPS 生产级防封套件</b>（<code>socks5-http-bridge.mjs</code> + <code>vps-exit-audit.mjs</code> + 升级版 <code>vps-bootstrap.sh</code>）：零依赖本地 HTTP 桥接器彻底解决 <code>socks5://</code> 在 Claude CLI 报 <code>UnsupportedProtocol</code> 与账密暴露、远端 DNS 解析零泄露、Docker 辅助共存（<code>aux.slice</code> 资源总闸 + 独立 <code>nftables</code> 表拦截容器访问静态住宅 IP + 挂载审计），以及覆盖登录/查额度/到期清盘的完整实战手册（见 <a href="skills/claude-defender/references/vps-remote-guide.md">VPS 远端防封实战指南</a>）。</li>
         <li>🔒 <b>v1.5.1 红队加固工作区沙箱 &amp; 出站硬化</b>（<code>workspace-sandbox-guard.mjs</code> + <code>socks5-http-bridge.mjs</code>）：全匹配 <code>matcher: "*"</code> + <code>PreSkillShellCommand</code> + <code>onFailure: "block"</code>，支持 <code>trustedMcpTools</code> 白名单、阻断 <code>ReadMcpResourceTool</code>、<code>WebFetch</code> 私网/回环/云元数据/IPv6 SSRF（零本地 DNS 泄露）、环境变量展开、<code>git -C</code>、<code>node -e</code> 与跨槽位凭据读取；本地桥接器新增每实例随机 <code>Proxy-Authorization</code> 鉴权、并发/空闲超时与异常退出联动杀子进程（详见 <a href="SECURITY-HARDENING-1.5.1.md">v1.5.1 安全加固说明</a> 与 <a href="skills/claude-defender/references/workspace-sandbox-guide.md">工作区沙箱指南</a>）。</li>
+        <li>🧭 <b>v1.5.2 出口 IP 鉴真 &amp; 真家宽 VPS 落地工程手册</b>（<code>references/ip-selection-and-audit.md</code>）：完整沉淀 4 步 RDAP/ASN/Netname/PTR + <code>/24</code> 邻段真假家宽鉴真法、多源交叉验货工具箱（打破单一 IPQS 焦虑）、Ubuntu 24.04 <code>ssh.socket</code> 高位端口 + <code>01-*</code> First-Match 加固 + 零 Shell 权限 <code>restrict,port-forwarding</code> SSH 转发账户、<code>fallback</code> 优于 <code>url-test</code> 前置实测，以及 Persona/Portal KYC 与美东/美西跨时区混排指南。</li>
       </ul>
     </td>
   </tr>
@@ -522,7 +523,8 @@ claude-defender/
 │           ├── vm-isolation-guide.md         # 路线 B：轻量化虚拟机 / Cage 隔离实战
 │           ├── vps-remote-guide.md           # 路线 C：海外独立 VPS 与远端开发机指南
 │           ├── firewall-and-ipv4.md          # 全机 IPv4-Only 与三平台防火墙 Kill-Switch
-│           ├── account-lifecycle-and-recovery.md # 订阅渠道、冷启动、申诉与痕迹清理
+│           ├── ip-selection-and-audit.md     # 出口 IP 选型、真假家宽 4 步鉴真与多源交叉验货
+│           ├── account-lifecycle-and-recovery.md # 订阅渠道、冷启动、KYC 辨析与痕迹清理
 │           └── redlines-and-checklist.md     # 防封底线、验收矩阵与高频排障手册
 ├── README.md                                 # 中文主文档
 ├── README.en.md                              # English Documentation

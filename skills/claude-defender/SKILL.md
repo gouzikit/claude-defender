@@ -193,5 +193,6 @@ node scripts/claude-defender.mjs audit --json
 - **工作区目录沙箱指南（本机 CLI · 回环 Loop · VPS 三端统一）**：限制每个 Claude 账号只能在指定项目目录与只读 Skill/工具内操作，阻断跨账号翻目录、敏感凭据读取与 Bash 越界逃逸 → [references/workspace-sandbox-guide.md](references/workspace-sandbox-guide.md)
 - **路线 C（海外独立 VPS / 远端执行机生产实战指南）**：选型与零超售压测、跨机「一号一 IP」、`socks5-http-bridge.mjs` 解决 Claude CLI 协议不兼容、登录/查额度/主控/终端续聊 7 大隐蔽泄露点、原生 `bwrap` + Docker `aux.slice` & `nftables` 共存方案、最小权限反向 SSH 隧道与到期清盘规范 → [references/vps-remote-guide.md](references/vps-remote-guide.md)
 - **全机 IPv4-Only 与防火墙 Kill-Switch**：三平台关闭公网 IPv6（含回滚）、Windows Firewall / macOS PF / Linux UFW 防直连与取证 → [references/firewall-and-ipv4.md](references/firewall-and-ipv4.md)
-- **账号生命周期、订阅与封号恢复**：订阅渠道对比、新号冷启动节奏、申诉要点与废弃槽位痕迹清理 → [references/account-lifecycle-and-recovery.md](references/account-lifecycle-and-recovery.md)
+- **出口 IP 选型、真假家宽 4 步鉴真与原生真家宽 VPS 落地**：打破单一 IPQS 分数焦虑、ASN/RDAP/Netname/PTR 与 `/24` 邻段 4 步验真法、多源交叉工具箱、采购避雷清单，以及民宅封 22 端口迁高位端口（Ubuntu 24.04 `ssh.socket` + `01-*` First-Match + 零 Shell `restrict,port-forwarding` 账户 + 美东/美西 `--auto-tz` 混排） → [references/ip-selection-and-audit.md](references/ip-selection-and-audit.md)
+- **账号生命周期、订阅与封号恢复**：订阅渠道对比、手机同出口热点内购、Free→Pro→Max 冷启动节奏、Persona/Portal KYC 辨析、申诉要点与废弃槽位痕迹清理 → [references/account-lifecycle-and-recovery.md](references/account-lifecycle-and-recovery.md)
 - **防封红线与高频排障表**：`Couldn't verify your browser`、`ECONNRESET`、中国/香港 DNS 泄露、Chrome 多开复用进程陷阱 → [references/redlines-and-checklist.md](references/redlines-and-checklist.md)

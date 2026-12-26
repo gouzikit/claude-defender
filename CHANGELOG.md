@@ -2,6 +2,17 @@
 
 All notable changes to **Claude Defender** are documented in this file.
 
+## [1.5.2] - 2026-12-26
+
+### Docs & Production Field Playbook
+- **New Reference Guide (`skills/claude-defender/references/ip-selection-and-audit.md`)**:
+  - **Exit-IP Tiering & Single-DB Myth-Busting**: Explains why commercial static ISP subnets frequently trigger high IPQualityScore (`85–99%`) while remaining clean on AbuseIPDB (`0%`), Scamalytics, and `ip-api`, and defines evidence-based criteria across commercial static ISP proxies, dual-ISP broadcast VPS, and physical residential fiber VPS.
+  - **4-Step Genuine Residential Verification**: ASN filtering (excluding cloud/datacenter and Tier-1 transit backbones), ARIN/RIR `DIRECT ALLOCATION` registrant inspection, Netname/Remarks keyword checks, and PTR reverse DNS + `/24` neighbor & multi-DB timezone consistency checks.
+  - **Multi-Source Audit Toolbox & Procurement Anti-Patterns**: Curated cross-verification matrix (`ipx.al`, `ip.net.coffee`, `meowvps`, `iplark`, `Check.Place`, `claude-defender gate`), ASN-level variance screening, commercial-enterprise swap warnings, P2P "free residential" risk warnings, and the 50/50 principle ("true residential IP ≠ ban immunity").
+  - **Native Residential VPS Minimal-Privilege SSH Onboarding**: Battle-tested workflow for residential ISPs blocking inbound port 22 — Ubuntu 24.04 persistent `ssh.socket` drop-in (`0.0.0.0:<high-port>`), `01-claude-defender.conf` (OpenSSH first-match-wins over `10-*` vendor defaults), zero-shell forwarding account (`restrict,port-forwarding` + `/usr/sbin/nologin`) with Ed25519 host-key pinning, IPv4-Only + BBR + UFW single-port firewall, and mixed US-East/US-West `--auto-tz` slot isolation.
+- **Account Lifecycle & KYC Differentiation (`skills/claude-defender/references/account-lifecycle-and-recovery.md`)**: Added same-exit airplane-mode hotspot subscription hygiene, `Free → Pro (1–4 weeks) → Max` ramp discipline, and practical distinction between subscription-time Persona KYC vs post-flag Portal KYC.
+- **Clash Front-End & Troubleshooting (`hybrid-whitelist-and-speed.md`, `redlines-and-checklist.md`)**: Documented why `fallback` (`AI前置-自动故障转移`) outperforms `url-test` for chained residential ISPs (preventing trans-Pacific routing regressions and SSE resets), relay-first residential SSH failover, and port-22 residential upstream block troubleshooting.
+
 ## [1.5.1] - 2026-12-23
 
 ### Security hardening
