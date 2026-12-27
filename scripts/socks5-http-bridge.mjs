@@ -555,6 +555,124 @@ export function createSocks5HttpBridge(upstreamUrl, opts = {}) {
   };
 }
 
+export const IANA_TZ_RE = /^[A-Za-z0-9_+-]+(?:\/[A-Za-z0-9_+-]+){1,2}$/;
+
+/**
+ * Attach to an isolated Chromium/Chrome/Edge process launched with `--remote-debugging-pipe`
+ * (stdio[3] = write to browser, stdio[4] = read from browser):
+ *  - Recursively auto-attaches `page`, `iframe` (OOPIFs such as Cloudflare Turnstile / Google OAuth),
+ *    `service_worker`, and `worker` targets so sub-targets never stall on HTTP 407.
+ *  - Supplies Basic credentials ONLY for the exact loopback bridge origin and realm.
+ *  - Applies `Emulation.setTimezoneOverride` per target so Windows Chrome aligns `Intl` / `Date`
+ *    timezone with the exit IP even though Chromium on Windows ignores `env.TZ`.
+ *  - Fail-Closed on corrupted JSON framing or pipe close; fault-tolerant on transient detached-session
+ *    events during OAuth `COOP: same-origin` process swaps.
+ */
+export function attachBrowserCdp(child, {
+  origin = '',
+  authToken = '',
+  realm = 'claude-defender-loopback',
+  targetUrl = '',
+  timezone = '',
+  attachChild = null,
+} = {}) {
+  const input = child?.stdio?.[3];
+  const output = child?.stdio?.[4];
+  const stop = () => {
+    if (child && child.exitCode == null && child.signalCode == null) {
+      try { child.kill?.('SIGKILL'); } catch { /* already exited */ }
+    }
+  };
+  if (!input || !output) {
+    stop();
+    throw new Error('无法建立隔离浏览器 CDP 认证管道（缺少 stdio[3]/stdio[4]）');
+  }
+  attachChild?.(child);
+  const normalizedOrigin = String(origin || '').replace(/\/$/, '').toLowerCase();
+  const handleAuth = Boolean(authToken && normalizedOrigin);
+  const cleanTz = typeof timezone === 'string' && IANA_TZ_RE.test(timezone.trim()) ? timezone.trim() : '';
+  const authTypes = new Set(['page', 'iframe', 'service_worker', 'worker']);
+  let id = 0;
+  let buf = '';
+  let firstPage = Boolean(targetUrl);
+
+  const send = (method, params, sessionId) => {
+    if (input.destroyed || input.writableEnded || !input.writable) return false;
+    try {
+      input.write(JSON.stringify({ id: ++id, method, params, ...(sessionId ? { sessionId } : {}) }) + '\0');
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
+  const onMessage = (msg) => {
+    if (!msg || typeof msg !== 'object' || !msg.method) return;
+    const { method, params = {}, sessionId } = msg;
+    if (method === 'Target.attachedToTarget') {
+      const session = params.sessionId;
+      const type = params.targetInfo?.type;
+      if (session && authTypes.has(type)) {
+        if (handleAuth) send('Fetch.enable', { handleAuthRequests: true }, session);
+        if (cleanTz) send('Emulation.setTimezoneOverride', { timezoneId: cleanTz }, session);
+        if (type === 'page' || type === 'iframe') {
+          send('Target.setAutoAttach', {
+            autoAttach: true,
+            waitForDebuggerOnStart: true,
+            flatten: true,
+            filter: [{ type: 'iframe' }, { type: 'worker' }, { type: 'service_worker' }],
+          }, session);
+        }
+        if (firstPage && type === 'page') {
+          firstPage = false;
+          send('Page.navigate', { url: targetUrl }, session);
+        }
+      }
+      if (session) send('Runtime.runIfWaitingForDebugger', {}, session);
+    } else if (method === 'Fetch.requestPaused') {
+      if (params.requestId) send('Fetch.continueRequest', { requestId: params.requestId }, sessionId);
+    } else if (method === 'Fetch.authRequired') {
+      const a = params.authChallenge;
+      if (!params.requestId || !a || typeof a !== 'object') return;
+      const challengeOrigin = String(a.origin || '').replace(/\/$/, '').toLowerCase();
+      const local = handleAuth &&
+        a.source === 'Proxy' &&
+        challengeOrigin === normalizedOrigin &&
+        String(a.scheme || '').toLowerCase() === 'basic' &&
+        a.realm === realm;
+      const authChallengeResponse = local
+        ? { response: 'ProvideCredentials', username: 'bridge', password: authToken }
+        : { response: a.source === 'Proxy' ? 'CancelAuth' : 'Default' };
+      send('Fetch.continueWithAuth', { requestId: params.requestId, authChallengeResponse }, sessionId);
+    }
+  };
+
+  for (const stream of [input, output]) {
+    stream.on('error', stop);
+    stream.once('close', stop);
+  }
+  output.setEncoding('utf8');
+  output.on('data', (chunk) => {
+    buf += chunk;
+    if (buf.length > 8 * 1024 * 1024) return stop();
+    let end;
+    while ((end = buf.indexOf('\0')) >= 0) {
+      const frame = buf.slice(0, end);
+      buf = buf.slice(end + 1);
+      let parsed;
+      try { parsed = JSON.parse(frame); } catch { return stop(); }
+      try { onMessage(parsed); } catch { /* 单个已销毁会话事件不误杀整个隔离浏览器 */ }
+    }
+  });
+
+  send('Target.setAutoAttach', {
+    autoAttach: true,
+    waitForDebuggerOnStart: true,
+    flatten: true,
+    filter: [{ type: 'page' }, { type: 'iframe' }, { type: 'service_worker' }, { type: 'worker' }],
+  });
+}
+
 function parseCliArgs(argv) {
   const args = {
     upstream: process.env.DEFENDER_UPSTREAM_PROXY || '',

@@ -835,22 +835,30 @@ function main(config) {
 }
 
 // ---------------------------------------------------------------- 3. browser profile & launcher
-function findChrome() {
+function findChrome({ platform = process.platform, env = process.env } = {}) {
   const candidates = [];
-  if (process.platform === 'win32') {
-    const pf = process.env.ProgramFiles || 'C:\\Program Files';
-    const pf86 = process.env['ProgramFiles(x86)'] || 'C:\\Program Files (x86)';
-    const localApp = process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
+  if (platform === 'win32') {
+    const pf = env.ProgramFiles || env.PROGRAMFILES || 'C:\\Program Files';
+    const pf86 = env['ProgramFiles(x86)'] || env['PROGRAMFILES(X86)'] || 'C:\\Program Files (x86)';
+    const localApp = env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local');
     candidates.push(
       path.join(pf, 'Google', 'Chrome', 'Application', 'chrome.exe'),
       path.join(pf86, 'Google', 'Chrome', 'Application', 'chrome.exe'),
       path.join(localApp, 'Google', 'Chrome', 'Application', 'chrome.exe'),
+      path.join(pf, 'BraveSoftware', 'Brave-Browser', 'Application', 'brave.exe'),
+      path.join(pf86, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+      path.join(pf, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
     );
-  } else if (process.platform === 'darwin') {
-    candidates.push('/Applications/Google Chrome.app/Contents/MacOS/Google Chrome', '/Applications/Chromium.app/Contents/MacOS/Chromium');
+  } else if (platform === 'darwin') {
+    candidates.push(
+      '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+      '/Applications/Chromium.app/Contents/MacOS/Chromium',
+      '/Applications/Brave Browser.app/Contents/MacOS/Brave Browser',
+      '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
+    );
   } else {
-    for (const d of (process.env.PATH || '').split(path.delimiter).filter(Boolean)) {
-      for (const n of ['google-chrome', 'google-chrome-stable', 'chromium', 'chromium-browser']) candidates.push(path.join(d, n));
+    for (const d of (env.PATH || '').split(path.delimiter).filter(Boolean)) {
+      for (const n of ['google-chrome', 'google-chrome-stable', 'chromium', 'chromium-browser', 'microsoft-edge']) candidates.push(path.join(d, n));
     }
   }
   return candidates.find((p) => fs.statSync(p, { throwIfNoEntry: false })?.isFile()) || '';
@@ -910,6 +918,14 @@ export function hardenChromeProfileDir(userDataDir, { acceptLanguages = '', allP
     for (const { prFile } of profileFiles) if (fs.existsSync(prFile)) fs.copyFileSync(prFile, `${prFile}.bak-${Date.now()}`);
   }
   ls.dns_over_https = { mode: 'secure', templates: DOH_TEMPLATE };
+  ls.background_mode = {
+    ...(ls.background_mode && typeof ls.background_mode === 'object' ? ls.background_mode : {}),
+    enabled: false,
+  };
+  ls.startup_boost = {
+    ...(ls.startup_boost && typeof ls.startup_boost === 'object' ? ls.startup_boost : {}),
+    enabled: false,
+  };
   writeJsonAtomic(lsFile, ls);
 
   const updatedProfiles = [];
@@ -1445,33 +1461,100 @@ function explicitProxyFromFlags(flags) {
   return file ? readProxyFile(file) : raw;
 }
 
-function isProfileLockActive(userDataDir) {
-  for (const lockName of ['SingletonLock', 'lockfile']) {
-    const p = path.join(userDataDir, lockName);
-    if (fs.existsSync(p)) return true;
-    try {
-      fs.lstatSync(p); // SingletonLock on Linux/macOS is a dangling symlink while Chrome is open
-      return true;
-    } catch { /* not present */ }
+const IANA_TZ_RE = /^[A-Za-z0-9_+-]+(?:\/[A-Za-z0-9_+-]+){1,2}$/;
+
+export function isProfileLockActive(userDataDir) {
+  // Windows: Chrome holds an exclusive lock on `lockfile`; stale crash files can be opened r+.
+  try {
+    fs.closeSync(fs.openSync(path.join(userDataDir, 'lockfile'), 'r+'));
+  } catch (e) {
+    if (e.code !== 'ENOENT') return true;
   }
-  return false;
+  // Linux/macOS: SingletonLock is a symlink whose target ends with `-<pid>`.
+  let pid = 0;
+  try {
+    const target = fs.readlinkSync(path.join(userDataDir, 'SingletonLock'));
+    pid = Number(/-(\d+)$/.exec(target)?.[1]);
+  } catch { /* not a symlink or absent */ }
+  if (!pid) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return e.code === 'EPERM';
+  }
 }
 
-export function checkIsolatedBrowserExitGuard(userDataDir, proxyUrl, { isOpen = isProfileLockActive } = {}) {
+export function checkIsolatedBrowserExitGuard(userDataDir, proxyUrl, { isOpen = isProfileLockActive, bridged = false, bridgeUrl = '' } = {}) {
   const exitFile = path.join(userDataDir, 'defender-exit.json');
   const via = proxyUrl ? crypto.createHash('sha256').update(String(proxyUrl)).digest('hex').slice(0, 16) : '';
   const info = proxyUrl ? parseProxyUrl(proxyUrl) : null;
   const label = info ? info.label : '';
   if (isOpen(userDataDir)) {
     const prev = readJsonSafe(exitFile, null);
-    if (prev && prev.via !== via) {
+    if (!prev || typeof prev.via !== 'string') {
+      return {
+        ok: false,
+        reason: '隔离浏览器窗口仍开着但缺少有效的出口记录（Fail-Closed），请先彻底关闭该槽位浏览器窗口后再启动。',
+      };
+    }
+    if (prev.via !== via) {
       return {
         ok: false,
         reason: `隔离 Chrome 窗口仍开着且绑定的是旧出口（${prev.label || '本机网络'}），与当前出口（${label || '本机网络'}）不一致！Chrome 复用进程会忽略新代理参数，请先彻底关闭该槽位 Chrome 窗口后再启动。`,
       };
     }
+    if (bridged && (!prev.bridged || (bridgeUrl && prev.bridgeUrl !== bridgeUrl))) {
+      return {
+        ok: false,
+        reason: '隔离浏览器窗口仍开着且绑定的是旧桥接会话（端口已失效），请先彻底关闭该槽位浏览器窗口后再启动。',
+      };
+    }
   }
-  return { ok: true, record: { via, label, updatedAt: new Date().toISOString() }, exitFile };
+  return {
+    ok: true,
+    record: { via, label, ...(bridged ? { bridged: true, ...(bridgeUrl ? { bridgeUrl } : {}) } : {}), updatedAt: new Date().toISOString() },
+    exitFile,
+  };
+}
+
+export function buildIsolatedBrowserLaunchSpec({
+  userDataDir,
+  proxyServer = '',
+  isLoopbackProxy = false,
+  bridged = false,
+  url = 'https://claude.ai',
+  timezone = '',
+  acceptLang = '',
+  platform = process.platform,
+  baseEnv = process.env,
+  cdpTz = false,
+} = {}) {
+  const cleanTz = typeof timezone === 'string' && IANA_TZ_RE.test(timezone.trim()) ? timezone.trim() : '';
+  const primaryLang = String(acceptLang || '').split(',')[0].trim();
+  // Use CDP pipe when authenticating to local bridge OR when Windows Chromium needs native Emulation.setTimezoneOverride
+  const useCdp = Boolean(bridged || (cleanTz && (platform === 'win32' || cdpTz)));
+  const env = Object.fromEntries(
+    Object.entries(baseEnv).filter(([k]) => !/^(?:(?:https?|all|no)_proxy|DEFENDER_UPSTREAM_PROXY)$/i.test(k)),
+  );
+  if (cleanTz) env.TZ = cleanTz;
+  const args = [
+    `--user-data-dir=${userDataDir}`,
+    ...(proxyServer ? [
+      `--proxy-server=${proxyServer}`,
+      '--proxy-bypass-list=localhost;127.0.0.1;::1',
+      ...(isLoopbackProxy || bridged ? ['--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1, EXCLUDE localhost, EXCLUDE ::1'] : []),
+      '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
+    ] : []),
+    ...(primaryLang ? [`--lang=${primaryLang}`] : []),
+    '--no-first-run',
+    '--no-default-browser-check',
+    '--disable-background-mode',
+    '--disable-features=msEdgeStartupBoost',
+    '--disable-sync',
+    ...(useCdp ? ['--remote-debugging-pipe', 'about:blank'] : [url]),
+  ];
+  return { args, env, useCdp, cleanTz, primaryLang };
 }
 
 async function cmdBrowser(flags) {
@@ -1488,9 +1571,6 @@ async function cmdBrowser(flags) {
   if (proxy) {
     pInfo = parseProxyUrl(proxy);
     if (!pInfo) die('代理地址格式无效');
-    if (pInfo.hasAuth || pInfo.protocol === 'socks5h:') {
-      die('该代理需要先映射至不含凭据的本机浏览器代理端口，请使用已有的 Clash 槽位');
-    }
     if (flags.strict || flags['auto-tz']) {
       const gate = await runGate(proxy, { peers });
       if (!gate.ok) die(`Fail-Closed 门禁拦截：\n  - ${gate.reasons.join('\n  - ')}`);
@@ -1504,32 +1584,86 @@ async function cmdBrowser(flags) {
   }
 
   const chrome = findChrome();
-  if (!chrome) die('未检测到 Google Chrome，请先安装 Chrome');
+  if (!chrome) die('未检测到 Chromium 系浏览器（Chrome / Brave / Edge），请先安装 Google Chrome');
   const baseDir = flags['data-dir'] || path.join(os.homedir(), '.claude-defender', 'profiles');
   const userDataDir = path.join(baseDir, `claude-${slot}`);
-  const exitGuard = checkIsolatedBrowserExitGuard(userDataDir, proxy || '');
-  if (!exitGuard.ok) die(`Fail-Closed 拦截（防旧窗口偷走旧 IP）：${exitGuard.reason}`);
-  hardenChromeProfileDir(userDataDir, { acceptLanguages: acceptLang || 'en-US,en' });
-  writeJsonAtomic(exitGuard.exitFile, exitGuard.record, true);
 
-  const env = { ...process.env };
-  if (detectedTz) env.TZ = detectedTz;
-  const args = [
-    `--user-data-dir=${userDataDir}`,
-    ...(proxy ? [
-      `--proxy-server=${proxy}`,
-      '--proxy-bypass-list=localhost;127.0.0.1;::1',
-      ...(pInfo?.isLoopback ? ['--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1, EXCLUDE localhost'] : []),
-    ] : []),
-    ...(acceptLang ? [`--lang=${acceptLang.split(',')[0]}`] : []),
-    '--no-first-run',
-    '--no-default-browser-check',
+  // Credentialed / SOCKS5 / SOCKS5H / allowlisted proxies automatically spin up an authenticated local bridge
+  const needsBridge = Boolean(proxy && (pInfo.hasAuth || pInfo.protocol.startsWith('socks') || process.env.DEFENDER_EGRESS_ALLOWED_HOSTS));
+  let activeBridge = null;
+  let bridgeBound = null;
+  const exitGuard = checkIsolatedBrowserExitGuard(userDataDir, proxy || '', { bridged: needsBridge });
+  if (!exitGuard.ok) die(`Fail-Closed 拦截（防旧窗口偷走旧 IP）：${exitGuard.reason}`);
+
+  if (needsBridge) {
+    const { createSocks5HttpBridge } = await import('./socks5-http-bridge.mjs');
+    activeBridge = createSocks5HttpBridge(proxy);
+    bridgeBound = await activeBridge.listen(0, '127.0.0.1');
+  }
+
+  const browserProxy = bridgeBound ? bridgeBound.url : (proxy || '');
+  const spec = buildIsolatedBrowserLaunchSpec({
+    userDataDir,
+    proxyServer: browserProxy,
+    isLoopbackProxy: Boolean(pInfo?.isLoopback),
+    bridged: needsBridge,
     url,
-  ];
-  for (const k of Object.keys(env)) if (/^(?:(?:https?|all|no)_proxy|DEFENDER_UPSTREAM_PROXY)$/i.test(k)) delete env[k];
-  const child = spawn(chrome, args, { detached: true, stdio: 'ignore', env });
+    timezone: detectedTz,
+    acceptLang,
+    cdpTz: Boolean(flags['cdp-tz']),
+  });
+
+  hardenChromeProfileDir(userDataDir, { acceptLanguages: acceptLang || 'en-US,en' });
+  const record = { ...exitGuard.record, ...(bridgeBound ? { bridged: true, bridgeUrl: bridgeBound.url } : {}) };
+  writeJsonAtomic(exitGuard.exitFile, record, true);
+
+  const child = spawn(chrome, spec.args, {
+    detached: !spec.useCdp,
+    stdio: spec.useCdp ? ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'] : 'ignore',
+    env: spec.env,
+  });
+
+  if (spec.useCdp) {
+    const { attachBrowserCdp } = await import('./socks5-http-bridge.mjs');
+    attachBrowserCdp(child, {
+      origin: bridgeBound?.url || '',
+      authToken: bridgeBound?.authToken || '',
+      targetUrl: url,
+      timezone: spec.cleanTz,
+      attachChild: activeBridge?.attachChild,
+    });
+    const modeLabel = [
+      needsBridge ? '认证桥接' : '',
+      spec.cleanTz ? `CDP 时区(${spec.cleanTz})` : '',
+    ].filter(Boolean).join(' + ');
+    console.log(`✅ 已打开隔离浏览器 | 账号: ${slot} | 代理: ${pInfo ? pInfo.label : '未指定'}${modeLabel ? ' | ' + modeLabel : ''}${acceptLang ? ' | 语言: ' + acceptLang : ''} | 目录: ${userDataDir}`);
+    console.log('[claude-defender] 正在守护隔离浏览器会话（关闭浏览器窗口后自动退出并回收资源）...');
+    const cleanup = async () => {
+      if (activeBridge) {
+        const b = activeBridge;
+        activeBridge = null;
+        try { await b.close(); } catch { /* ignore */ }
+      }
+    };
+    const onSig = async () => {
+      try { child.kill('SIGTERM'); } catch { /* ignore */ }
+      await cleanup();
+      process.exit(0);
+    };
+    process.once('SIGINT', onSig);
+    process.once('SIGTERM', onSig);
+    await new Promise((resolve) => {
+      child.once('exit', () => resolve());
+      child.once('error', () => resolve());
+    });
+    process.removeListener('SIGINT', onSig);
+    process.removeListener('SIGTERM', onSig);
+    await cleanup();
+    return;
+  }
+
   child.unref();
-  console.log(`✅ 已打开隔离 Chrome 窗口 | 账号: ${slot} | 代理: ${pInfo ? pInfo.label : '未指定'}${detectedTz ? ' | TZ: ' + detectedTz : ''}${acceptLang ? ' | 语言: ' + acceptLang : ''} | 目录: ${userDataDir}`);
+  console.log(`✅ 已打开隔离 Chrome 窗口 | 账号: ${slot} | 代理: ${pInfo ? pInfo.label : '未指定'}${spec.cleanTz ? ' | TZ: ' + spec.cleanTz : ''}${acceptLang ? ' | 语言: ' + acceptLang : ''} | 目录: ${userDataDir}`);
 }
 
 async function cmdRun(flags, rest) {
@@ -1569,7 +1703,7 @@ async function cmdRun(flags, rest) {
 
   const env = { ...process.env };
   for (const k of Object.keys(env)) {
-    if (/^(?:http_proxy|https_proxy|all_proxy|no_proxy|DEFENDER_UPSTREAM_PROXY$|ANTHROPIC_|CLAUDECODE$|CLAUDE_CONFIG_DIR$|CODEX_HOME$|OPENAI_API_KEY$|CODEX_API_KEY$)/i.test(k)) delete env[k];
+    if (/^(?:http_proxy|https_proxy|all_proxy|no_proxy|DEFENDER_UPSTREAM_PROXY$|ANTHROPIC_|CLAUDECODE$|CLAUDE_CONFIG_DIR$|CLAUDE_CODE_OAUTH_TOKEN$|CLAUDE_CODE_OAUTH_REFRESH_TOKEN$|CLAUDE_CODE_USE_(?:BEDROCK|VERTEX|FOUNDRY)$|CODEX_HOME$|OPENAI_API_KEY$|CODEX_API_KEY$)/i.test(k)) delete env[k];
   }
   for (const k of ['HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY']) env[k] = env[k.toLowerCase()] = effectiveProxy;
   env.NO_PROXY = env.no_proxy = 'localhost,127.0.0.1,::1';

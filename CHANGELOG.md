@@ -2,6 +2,18 @@
 
 All notable changes to **Claude Defender** are documented in this file.
 
+## [1.5.3] - 2026-12-27
+
+### Isolated Browser & OAuth Hardening
+- **Native Windows Chrome Timezone Alignment + Authenticated/SOCKS5H Browser Bridge (`scripts/socks5-http-bridge.mjs`, `scripts/claude-defender.mjs`)**:
+  - Added `attachBrowserCdp` over `--remote-debugging-pipe`: recursively auto-attaches `page`, `iframe` (OOPIFs such as Cloudflare Turnstile & Google OAuth), `service_worker`, and `worker` targets so sub-targets never stall on HTTP 407, normalizes `authChallenge.origin` matching, applies `Emulation.setTimezoneOverride` per target (fixing Windows Chromium ignoring `env.TZ`), and isolates transient detached-session errors during OAuth `COOP: same-origin` swaps without killing Chrome while remaining Fail-Closed on corrupted JSON framing.
+  - `cmdBrowser` now natively supports `socks5://`, `socks5h://`, and credentialed (`--proxy-file`) upstream proxies via automatic local `socks5-http-bridge` + CDP pipe auth (zero Clash required, zero credentials in argv or profile files), and falls back to Brave / Microsoft Edge if Google Chrome is not installed.
+- **Browser Isolation & Exit Guard Fixes (`scripts/claude-defender.mjs`)**:
+  - Added `EXCLUDE ::1` to `--host-resolver-rules` (preventing Windows IPv6 localhost OAuth callback failures), `--disable-background-mode`, `--disable-sync`, `--force-webrtc-ip-handling-policy=disable_non_proxied_udp`, and `Local State` `background_mode.enabled = false`.
+  - Upgraded `isProfileLockActive` to verify real Windows exclusive `lockfile` holds and POSIX `SingletonLock` PID liveness (eliminating stale crash-file false positives), and tightened `checkIsolatedBrowserExitGuard` to Fail-Closed when an open window lacks valid `defender-exit.json` metadata or holds a stale bridge session.
+  - Expanded `cmdRun` env sanitization to strip `CLAUDE_CODE_OAUTH_TOKEN`, `CLAUDE_CODE_OAUTH_REFRESH_TOKEN`, and `CLAUDE_CODE_USE_BEDROCK` / `VERTEX` / `FOUNDRY`.
+- **Docs & Regression Tests**: Added OAuth / Windows TZ / OOPIF 407 / IPv6 `::1` troubleshooting to `references/redlines-and-checklist.md` and full unit + real Windows Chrome E2E verification.
+
 ## [1.5.2] - 2026-12-26
 
 ### Docs & Production Field Playbook

@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import vm from 'node:vm';
 import net from 'node:net';
+import { PassThrough } from 'node:stream';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
@@ -31,6 +32,8 @@ import {
   testTcp,
   runGate,
   checkIsolatedBrowserExitGuard,
+  isProfileLockActive,
+  buildIsolatedBrowserLaunchSpec,
   DOH_TEMPLATE,
   CLAUDE_PRIVACY_ENV,
 } from './claude-defender.mjs';
@@ -44,6 +47,7 @@ import {
   validateUpstreamTarget,
   parseUpstreamUrl,
   createSocks5HttpBridge,
+  attachBrowserCdp,
 } from './socks5-http-bridge.mjs';
 
 import {
@@ -1220,4 +1224,154 @@ test('Diagnostic output hides endpoints and credentials without changing compari
   assert.equal(report.ip, '192.0.2.9');
   assert.equal(copy.success, true);
   assert.equal(normalizeProxyKey('invalid-sentinel'), '');
+});
+
+test('v1.5.3 isolated browser hardening: background_mode, launch spec, exit guard Fail-Closed, and CDP recursive OOPIF auth + timezone', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cd-v153-'));
+  try {
+    // 1. hardenChromeProfileDir writes background_mode.enabled = false and startup_boost.enabled = false
+    const { localState } = hardenChromeProfileDir(tmp, { acceptLanguages: 'en-US,en' });
+    const ls = JSON.parse(fs.readFileSync(localState, 'utf8'));
+    assert.equal(ls.background_mode.enabled, false);
+    assert.equal(ls.startup_boost.enabled, false);
+
+    // 2. isProfileLockActive does not false-positive on a stale unlocked lockfile
+    fs.writeFileSync(path.join(tmp, 'lockfile'), '');
+    assert.equal(isProfileLockActive(tmp), false);
+
+    // 3. checkIsolatedBrowserExitGuard fails closed when open window lacks defender-exit.json or has stale bridge session
+    const gMissing = checkIsolatedBrowserExitGuard(tmp, 'http://127.0.0.1:7901', { isOpen: () => true });
+    assert.equal(gMissing.ok, false);
+    assert.match(gMissing.reason, /缺少有效的出口记录/);
+
+    const gDirect = checkIsolatedBrowserExitGuard(tmp, 'http://127.0.0.1:7901', { isOpen: () => false });
+    fs.writeFileSync(gDirect.exitFile, JSON.stringify(gDirect.record), 'utf8');
+    const gStaleBridge = checkIsolatedBrowserExitGuard(tmp, 'http://127.0.0.1:7901', {
+      isOpen: () => true,
+      bridged: true,
+      bridgeUrl: 'http://127.0.0.1:45678',
+    });
+    assert.equal(gStaleBridge.ok, false);
+    assert.match(gStaleBridge.reason, /旧桥接会话/);
+
+    // 4. buildIsolatedBrowserLaunchSpec enforces EXCLUDE ::1, WebRTC/sync/background flags, TZ validation, and Windows CDP TZ
+    const winSpec = buildIsolatedBrowserLaunchSpec({
+      userDataDir: tmp,
+      proxyServer: 'http://127.0.0.1:7904',
+      isLoopbackProxy: true,
+      bridged: false,
+      url: 'https://claude.ai',
+      timezone: 'America/Los_Angeles',
+      acceptLang: 'en-US,en',
+      platform: 'win32',
+      baseEnv: { HTTP_PROXY: 'http://leak:1', DEFENDER_UPSTREAM_PROXY: 'socks5://u:p@1.2.3.4:1', KEEP_ME: '1' },
+    });
+    assert.equal(winSpec.useCdp, true);
+    assert.equal(winSpec.cleanTz, 'America/Los_Angeles');
+    assert.equal(winSpec.env.TZ, 'America/Los_Angeles');
+    assert.equal(winSpec.env.HTTP_PROXY, undefined);
+    assert.equal(winSpec.env.DEFENDER_UPSTREAM_PROXY, undefined);
+    assert.equal(winSpec.env.KEEP_ME, '1');
+    assert.ok(winSpec.args.includes('--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1, EXCLUDE localhost, EXCLUDE ::1'));
+    assert.ok(winSpec.args.includes('--force-webrtc-ip-handling-policy=disable_non_proxied_udp'));
+    assert.ok(winSpec.args.includes('--disable-background-mode'));
+    assert.ok(winSpec.args.includes('--disable-features=msEdgeStartupBoost'));
+    assert.ok(winSpec.args.includes('--disable-sync'));
+    assert.ok(winSpec.args.includes('--lang=en-US'));
+    assert.ok(winSpec.args.includes('--remote-debugging-pipe'));
+    assert.equal(winSpec.args.at(-1), 'about:blank');
+
+    const linuxNoBridge = buildIsolatedBrowserLaunchSpec({
+      userDataDir: tmp,
+      proxyServer: 'http://127.0.0.1:7904',
+      isLoopbackProxy: true,
+      bridged: false,
+      url: 'https://claude.ai',
+      timezone: 'bad;rm -rf /',
+      platform: 'linux',
+      baseEnv: {},
+    });
+    assert.equal(linuxNoBridge.useCdp, false);
+    assert.equal(linuxNoBridge.cleanTz, '');
+    assert.equal(linuxNoBridge.env.TZ, undefined);
+    assert.equal(linuxNoBridge.args.at(-1), 'https://claude.ai');
+
+    // 5. attachBrowserCdp: recursive OOPIF/worker autoAttach, normalized Fetch auth, timezone override, fault tolerance + Fail-Closed framing
+    const pipeIn = new PassThrough();
+    const pipeOut = new PassThrough();
+    const sent = [];
+    let killed = 0;
+    pipeIn.on('data', (chunk) => {
+      for (const frame of chunk.toString('utf8').split('\0').filter(Boolean)) sent.push(JSON.parse(frame));
+    });
+    const fakeChild = {
+      exitCode: null,
+      signalCode: null,
+      stdio: [null, null, null, pipeIn, pipeOut],
+      kill() { killed++; },
+    };
+    attachBrowserCdp(fakeChild, {
+      origin: 'http://127.0.0.1:43210',
+      authToken: 'a'.repeat(64),
+      targetUrl: 'https://claude.ai',
+      timezone: 'America/Los_Angeles',
+    });
+    assert.equal(sent[0].method, 'Target.setAutoAttach');
+    assert.deepEqual(sent[0].params.filter.map((f) => f.type), ['page', 'iframe', 'service_worker', 'worker']);
+
+    for (const [sid, type] of [['p1', 'page'], ['f1', 'iframe'], ['sw1', 'service_worker'], ['w1', 'worker']]) {
+      pipeOut.write(JSON.stringify({ method: 'Target.attachedToTarget', params: { sessionId: sid, targetInfo: { type } } }) + '\0');
+    }
+    assert.ok(sent.some((m) => m.sessionId === 'p1' && m.method === 'Page.navigate' && m.params.url === 'https://claude.ai'));
+    assert.ok(sent.some((m) => m.sessionId === 'p1' && m.method === 'Target.setAutoAttach'));
+    assert.ok(sent.some((m) => m.sessionId === 'f1' && m.method === 'Target.setAutoAttach'));
+    assert.ok(sent.some((m) => m.sessionId === 'f1' && m.method === 'Fetch.enable'));
+    assert.ok(sent.some((m) => m.sessionId === 'sw1' && m.method === 'Fetch.enable'));
+    assert.ok(sent.some((m) => m.sessionId === 'w1' && m.method === 'Fetch.enable'));
+    assert.ok(sent.some((m) => m.sessionId === 'f1' && m.method === 'Emulation.setTimezoneOverride' && m.params.timezoneId === 'America/Los_Angeles'));
+
+    // iframe Proxy authChallenge with uppercase + trailing slash matches loopback bridge origin
+    pipeOut.write(JSON.stringify({
+      method: 'Fetch.authRequired',
+      sessionId: 'f1',
+      params: {
+        requestId: 'req-if',
+        authChallenge: { source: 'Proxy', origin: 'HTTP://127.0.0.1:43210/', scheme: 'Basic', realm: 'claude-defender-loopback' },
+      },
+    }) + '\0');
+    const authReply = sent.find((m) => m.method === 'Fetch.continueWithAuth' && m.params.requestId === 'req-if');
+    assert.equal(authReply.params.authChallengeResponse.response, 'ProvideCredentials');
+    assert.equal(authReply.params.authChallengeResponse.password, 'a'.repeat(64));
+
+    // Wrong proxy origin -> CancelAuth; Server auth -> Default
+    pipeOut.write(JSON.stringify({
+      method: 'Fetch.authRequired',
+      sessionId: 'f1',
+      params: { requestId: 'req-wrong', authChallenge: { source: 'Proxy', origin: 'http://127.0.0.1:9999', scheme: 'Basic', realm: 'claude-defender-loopback' } },
+    }) + '\0');
+    assert.equal(sent.find((m) => m.params?.requestId === 'req-wrong').params.authChallengeResponse.response, 'CancelAuth');
+
+    // Transient malformed event (valid JSON) does not kill Chrome, corrupted JSON frame still kills Chrome (Fail-Closed)
+    pipeOut.write(JSON.stringify({ method: 'Fetch.authRequired', sessionId: 'gone', params: null }) + '\0');
+    assert.equal(killed, 0);
+    pipeOut.write('{corrupt-json\0');
+    assert.equal(killed, 1);
+
+    // 6. Timezone-only CDP mode (no bridge authToken): skips Fetch.enable, still sets Emulation.setTimezoneOverride + Page.navigate
+    const tzIn = new PassThrough(), tzOut = new PassThrough();
+    const tzSent = [];
+    tzIn.on('data', (chunk) => {
+      for (const frame of chunk.toString('utf8').split('\0').filter(Boolean)) tzSent.push(JSON.parse(frame));
+    });
+    attachBrowserCdp({ exitCode: null, signalCode: null, stdio: [null, null, null, tzIn, tzOut], kill() {} }, {
+      targetUrl: 'https://claude.ai',
+      timezone: 'America/New_York',
+    });
+    tzOut.write(JSON.stringify({ method: 'Target.attachedToTarget', params: { sessionId: 'p-tz', targetInfo: { type: 'page' } } }) + '\0');
+    assert.equal(tzSent.some((m) => m.method === 'Fetch.enable'), false);
+    assert.ok(tzSent.some((m) => m.sessionId === 'p-tz' && m.method === 'Emulation.setTimezoneOverride' && m.params.timezoneId === 'America/New_York'));
+    assert.ok(tzSent.some((m) => m.sessionId === 'p-tz' && m.method === 'Page.navigate' && m.params.url === 'https://claude.ai'));
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });
