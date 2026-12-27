@@ -48,6 +48,7 @@ import {
   parseUpstreamUrl,
   createSocks5HttpBridge,
   attachBrowserCdp,
+  createWindowsBrowserPeerGuard,
 } from './socks5-http-bridge.mjs';
 
 import {
@@ -1254,32 +1255,48 @@ test('v1.5.3 isolated browser hardening: background_mode, launch spec, exit guar
     assert.equal(gStaleBridge.ok, false);
     assert.match(gStaleBridge.reason, /旧桥接会话/);
 
-    // 4. buildIsolatedBrowserLaunchSpec enforces EXCLUDE ::1, WebRTC/sync/background flags, TZ validation, and Windows CDP TZ
-    const winSpec = buildIsolatedBrowserLaunchSpec({
+    // 4. buildIsolatedBrowserLaunchSpec enforces EXCLUDE ::1, WebRTC/sync/background flags, TZ validation, and zero-CDP default on Windows
+    const winDefaultSpec = buildIsolatedBrowserLaunchSpec({
       userDataDir: tmp,
       proxyServer: 'http://127.0.0.1:7904',
       isLoopbackProxy: true,
-      bridged: false,
+      bridged: true,
       url: 'https://claude.ai',
       timezone: 'America/Los_Angeles',
       acceptLang: 'en-US,en',
       platform: 'win32',
       baseEnv: { HTTP_PROXY: 'http://leak:1', DEFENDER_UPSTREAM_PROXY: 'socks5://u:p@1.2.3.4:1', KEEP_ME: '1' },
     });
-    assert.equal(winSpec.useCdp, true);
-    assert.equal(winSpec.cleanTz, 'America/Los_Angeles');
-    assert.equal(winSpec.env.TZ, 'America/Los_Angeles');
-    assert.equal(winSpec.env.HTTP_PROXY, undefined);
-    assert.equal(winSpec.env.DEFENDER_UPSTREAM_PROXY, undefined);
-    assert.equal(winSpec.env.KEEP_ME, '1');
-    assert.ok(winSpec.args.includes('--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1, EXCLUDE localhost, EXCLUDE ::1'));
-    assert.ok(winSpec.args.includes('--force-webrtc-ip-handling-policy=disable_non_proxied_udp'));
-    assert.ok(winSpec.args.includes('--disable-background-mode'));
-    assert.ok(winSpec.args.includes('--disable-features=msEdgeStartupBoost'));
-    assert.ok(winSpec.args.includes('--disable-sync'));
-    assert.ok(winSpec.args.includes('--lang=en-US'));
-    assert.ok(winSpec.args.includes('--remote-debugging-pipe'));
-    assert.equal(winSpec.args.at(-1), 'about:blank');
+    assert.equal(winDefaultSpec.useCdp, false, 'Windows defaults to zero-CDP so Google OAuth never blocks login');
+    assert.equal(winDefaultSpec.cleanTz, 'America/Los_Angeles');
+    assert.equal(winDefaultSpec.env.TZ, 'America/Los_Angeles');
+    assert.equal(winDefaultSpec.env.HTTP_PROXY, undefined);
+    assert.equal(winDefaultSpec.env.DEFENDER_UPSTREAM_PROXY, undefined);
+    assert.equal(winDefaultSpec.env.KEEP_ME, '1');
+    assert.ok(winDefaultSpec.args.includes('--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1, EXCLUDE localhost, EXCLUDE ::1'));
+    assert.ok(winDefaultSpec.args.includes('--force-webrtc-ip-handling-policy=disable_non_proxied_udp'));
+    assert.ok(winDefaultSpec.args.includes('--disable-background-mode'));
+    assert.ok(winDefaultSpec.args.includes('--disable-features=msEdgeStartupBoost'));
+    assert.ok(winDefaultSpec.args.includes('--disable-sync'));
+    assert.ok(winDefaultSpec.args.includes('--lang=en-US'));
+    assert.equal(winDefaultSpec.args.includes('--remote-debugging-pipe'), false);
+    assert.equal(winDefaultSpec.args.at(-1), 'https://claude.ai');
+
+    // Opt-in --cdp-tz on Windows activates CDP pipe for non-Google sites
+    const winCdpOptIn = buildIsolatedBrowserLaunchSpec({
+      userDataDir: tmp,
+      proxyServer: 'http://127.0.0.1:7904',
+      isLoopbackProxy: true,
+      bridged: false,
+      url: 'https://claude.ai',
+      timezone: 'America/Los_Angeles',
+      platform: 'win32',
+      cdpTz: true,
+      baseEnv: {},
+    });
+    assert.equal(winCdpOptIn.useCdp, true);
+    assert.ok(winCdpOptIn.args.includes('--remote-debugging-pipe'));
+    assert.equal(winCdpOptIn.args.at(-1), 'about:blank');
 
     const linuxNoBridge = buildIsolatedBrowserLaunchSpec({
       userDataDir: tmp,
@@ -1374,4 +1391,71 @@ test('v1.5.3 isolated browser hardening: background_mode, launch spec, exit guar
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test('v1.5.4 createWindowsBrowserPeerGuard & bridge authorize: allows browser descendants, blocks unrelated/PID-reused processes with 403', async (t) => {
+  let clock = 100_000;
+  const conns = new Map([
+    ['127.0.0.1:50001>127.0.0.1:41000', 2002], // child of browser root 2000
+    ['127.0.0.1:50002>127.0.0.1:41000', 3000], // unrelated process
+    ['127.0.0.1:50003>127.0.0.1:41000', 4000], // PID reuse: child created BEFORE parent
+  ]);
+  const procs = new Map([
+    [2000, { parent: 100, at: 100_100 }],
+    [2001, { parent: 2000, at: 100_200 }],
+    [2002, { parent: 2001, at: 100_300 }],
+    [3000, { parent: 100, at: 100_250 }],
+    [4000, { parent: 2000, at: 90_000 }], // earlier than root 2000 -> reject
+  ]);
+  const guard = createWindowsBrowserPeerGuard({
+    connections: async () => conns,
+    processes: async () => procs,
+    now: () => clock,
+  });
+
+  // Before any browser is registered -> Fail-Closed false
+  assert.equal(await guard.allow({ remoteAddress: '127.0.0.1', remotePort: 50001, localAddress: '127.0.0.1', localPort: 41000 }), false);
+
+  let exitCb = null;
+  guard.add({ pid: 2000, once: (ev, fn) => { if (ev === 'exit') exitCb = fn; } });
+
+  assert.equal(await guard.allow({ remoteAddress: '127.0.0.1', remotePort: 50001, localAddress: '127.0.0.1', localPort: 41000 }), true);
+  assert.equal(await guard.allow({ remoteAddress: '127.0.0.1', remotePort: 50002, localAddress: '127.0.0.1', localPort: 41000 }), false);
+  assert.equal(await guard.allow({ remoteAddress: '127.0.0.1', remotePort: 50003, localAddress: '127.0.0.1', localPort: 41000 }), false);
+
+  // Browser self-restart right after root exits -> tolerated within 1000ms window
+  clock = 101_000;
+  exitCb();
+  procs.delete(2000);
+  procs.set(2500, { parent: 2000, at: 101_500 });
+  conns.set('127.0.0.1:50004>127.0.0.1:41000', 2500);
+  assert.equal(await guard.allow({ remoteAddress: '127.0.0.1', remotePort: 50004, localAddress: '127.0.0.1', localPort: 41000 }), true);
+
+  // Bridge authorize integration: allowed socket gets 200, rejected socket gets 403 (no 407 Basic auth prompt)
+  let allowSocket = false;
+  const bridge = createSocks5HttpBridge('http://127.0.0.1:9', {
+    requireAuth: false,
+    authorize: async () => allowSocket,
+    dial: async () => {
+      const a = new PassThrough();
+      a.setTimeout = () => {};
+      queueMicrotask(() => a.end('OK'));
+      return a;
+    },
+  });
+  t.after(() => bridge.close());
+  const bound = await bridge.listen(0, '127.0.0.1');
+
+  const ask = () => new Promise((resolve, reject) => {
+    const sock = net.connect(bound.port, '127.0.0.1', () => {
+      sock.write('CONNECT claude.ai:443 HTTP/1.1\r\nHost: claude.ai:443\r\n\r\n');
+    });
+    let out = '';
+    sock.on('data', (d) => { out += d.toString('utf8'); });
+    sock.on('end', () => resolve(out));
+    sock.on('error', reject);
+  });
+  assert.match(await ask(), /^HTTP\/1\.1 403 Forbidden/);
+  allowSocket = true;
+  assert.match(await ask(), /^HTTP\/1\.1 200 Connection Established/);
 });

@@ -1532,8 +1532,10 @@ export function buildIsolatedBrowserLaunchSpec({
 } = {}) {
   const cleanTz = typeof timezone === 'string' && IANA_TZ_RE.test(timezone.trim()) ? timezone.trim() : '';
   const primaryLang = String(acceptLang || '').split(',')[0].trim();
-  // Use CDP pipe when authenticating to local bridge OR when Windows Chromium needs native Emulation.setTimezoneOverride
-  const useCdp = Boolean(bridged || (cleanTz && (platform === 'win32' || cdpTz)));
+  // Windows defaults to zero-CDP (using PID-tree bridge auth instead of --remote-debugging-pipe)
+  // so Google OAuth (`accounts.google.com`) never blocks the browser as automated.
+  // Use `--cdp-tz` explicitly when per-window Windows timezone override is needed on non-Google sites.
+  const useCdp = Boolean((bridged && platform !== 'win32') || (cleanTz && cdpTz));
   const env = Object.fromEntries(
     Object.entries(baseEnv).filter(([k]) => !/^(?:(?:https?|all|no)_proxy|DEFENDER_UPSTREAM_PROXY)$/i.test(k)),
   );
@@ -1588,16 +1590,29 @@ async function cmdBrowser(flags) {
   const baseDir = flags['data-dir'] || path.join(os.homedir(), '.claude-defender', 'profiles');
   const userDataDir = path.join(baseDir, `claude-${slot}`);
 
-  // Credentialed / SOCKS5 / SOCKS5H / allowlisted proxies automatically spin up an authenticated local bridge
+  // Credentialed / SOCKS5 / SOCKS5H / allowlisted proxies automatically spin up an authenticated local bridge.
+  // On Windows (unless --cdp-tz is opted in), authorize connections by browser PID tree so Chrome/Edge
+  // runs WITHOUT --remote-debugging-pipe (100% compatible with Google OAuth login).
   const needsBridge = Boolean(proxy && (pInfo.hasAuth || pInfo.protocol.startsWith('socks') || process.env.DEFENDER_EGRESS_ALLOWED_HOSTS));
+  const useWinPeerAuth = Boolean(needsBridge && process.platform === 'win32' && !flags['cdp-tz']);
   let activeBridge = null;
   let bridgeBound = null;
+  let peerGuard = null;
   const exitGuard = checkIsolatedBrowserExitGuard(userDataDir, proxy || '', { bridged: needsBridge });
   if (!exitGuard.ok) die(`Fail-Closed 拦截（防旧窗口偷走旧 IP）：${exitGuard.reason}`);
 
   if (needsBridge) {
-    const { createSocks5HttpBridge } = await import('./socks5-http-bridge.mjs');
-    activeBridge = createSocks5HttpBridge(proxy);
+    const { createSocks5HttpBridge, createWindowsBrowserPeerGuard } = await import('./socks5-http-bridge.mjs');
+    if (useWinPeerAuth) {
+      peerGuard = createWindowsBrowserPeerGuard();
+      activeBridge = createSocks5HttpBridge(proxy, {
+        requireAuth: false,
+        authorize: peerGuard.allow,
+        connectTimeoutMs: 30000,
+      });
+    } else {
+      activeBridge = createSocks5HttpBridge(proxy);
+    }
     bridgeBound = await activeBridge.listen(0, '127.0.0.1');
   }
 
@@ -1612,31 +1627,40 @@ async function cmdBrowser(flags) {
     acceptLang,
     cdpTz: Boolean(flags['cdp-tz']),
   });
+  const keepAlive = Boolean(spec.useCdp || needsBridge);
 
   hardenChromeProfileDir(userDataDir, { acceptLanguages: acceptLang || 'en-US,en' });
   const record = { ...exitGuard.record, ...(bridgeBound ? { bridged: true, bridgeUrl: bridgeBound.url } : {}) };
   writeJsonAtomic(exitGuard.exitFile, record, true);
 
   const child = spawn(chrome, spec.args, {
-    detached: !spec.useCdp,
+    detached: !keepAlive,
     stdio: spec.useCdp ? ['ignore', 'ignore', 'ignore', 'pipe', 'pipe'] : 'ignore',
     env: spec.env,
   });
 
-  if (spec.useCdp) {
-    const { attachBrowserCdp } = await import('./socks5-http-bridge.mjs');
-    attachBrowserCdp(child, {
-      origin: bridgeBound?.url || '',
-      authToken: bridgeBound?.authToken || '',
-      targetUrl: url,
-      timezone: spec.cleanTz,
-      attachChild: activeBridge?.attachChild,
-    });
+  if (keepAlive) {
+    if (spec.useCdp) {
+      const { attachBrowserCdp } = await import('./socks5-http-bridge.mjs');
+      attachBrowserCdp(child, {
+        origin: bridgeBound?.url || '',
+        authToken: bridgeBound?.authToken || '',
+        targetUrl: url,
+        timezone: spec.cleanTz,
+        attachChild: activeBridge?.attachChild,
+      });
+    } else if (peerGuard) {
+      peerGuard.add(child);
+      activeBridge?.attachChild(child);
+    }
     const modeLabel = [
-      needsBridge ? '认证桥接' : '',
-      spec.cleanTz ? `CDP 时区(${spec.cleanTz})` : '',
+      useWinPeerAuth ? '进程树鉴权桥接（无调试通道，兼容 Google 登录）' : (needsBridge ? 'CDP 认证桥接' : ''),
+      spec.useCdp && spec.cleanTz ? `CDP 时区(${spec.cleanTz})` : '',
     ].filter(Boolean).join(' + ');
     console.log(`✅ 已打开隔离浏览器 | 账号: ${slot} | 代理: ${pInfo ? pInfo.label : '未指定'}${modeLabel ? ' | ' + modeLabel : ''}${acceptLang ? ' | 语言: ' + acceptLang : ''} | 目录: ${userDataDir}`);
+    if (process.platform === 'win32' && !spec.useCdp && spec.cleanTz && Intl.DateTimeFormat().resolvedOptions().timeZone !== spec.cleanTz) {
+      console.log(`[claude-defender] ℹ Windows 默认不挂调试通道以兼容 Google 登录；当前系统时区与 ${spec.cleanTz} 不同，仅登非 Google 站点需独立时区可加 --cdp-tz`);
+    }
     console.log('[claude-defender] 正在守护隔离浏览器会话（关闭浏览器窗口后自动退出并回收资源）...');
     const cleanup = async () => {
       if (activeBridge) {
@@ -1664,6 +1688,9 @@ async function cmdBrowser(flags) {
 
   child.unref();
   console.log(`✅ 已打开隔离 Chrome 窗口 | 账号: ${slot} | 代理: ${pInfo ? pInfo.label : '未指定'}${spec.cleanTz ? ' | TZ: ' + spec.cleanTz : ''}${acceptLang ? ' | 语言: ' + acceptLang : ''} | 目录: ${userDataDir}`);
+  if (process.platform === 'win32' && spec.cleanTz && Intl.DateTimeFormat().resolvedOptions().timeZone !== spec.cleanTz) {
+    console.log(`[claude-defender] ℹ Windows 默认不挂调试通道以兼容 Google 登录；当前系统时区与 ${spec.cleanTz} 不同，仅登非 Google 站点需独立时区可加 --cdp-tz`);
+  }
 }
 
 async function cmdRun(flags, rest) {

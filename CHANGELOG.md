@@ -2,6 +2,16 @@
 
 All notable changes to **Claude Defender** are documented in this file.
 
+## [1.5.4] - 2026-12-27
+
+### Zero-CDP Windows Browser Isolation (Google OAuth Compatible)
+- **Windows PID-Tree Loopback Peer Guard (`scripts/socks5-http-bridge.mjs`, `scripts/claude-defender.mjs`)**:
+  - Real-account OAuth testing confirmed that `accounts.google.com` blocks Chromium launched with `--remote-debugging-pipe` as an automated browser.
+  - Added `createWindowsBrowserPeerGuard` (verified via `netstat -ano -p TCP` + `Win32_Process` parent chain and monotonic `CreationDate` anti-PID-reuse checks, Fail-Closed `403 Forbidden` for any other local process) and `opts.authorize` support in `createSocks5HttpBridge`.
+  - Windows `cmdBrowser` now launches a **100% genuine, zero-CDP browser** (`navigator.webdriver === false`) by default for both plain Clash ports and credentialed / `socks5h://` bridged proxies — passing Google, Claude, Codex, and Antigravity OAuth cleanly.
+  - Windows CDP timezone override (`Emulation.setTimezoneOverride`) is now explicitly opt-in via `--cdp-tz` (for non-Google sites only) so `--auto-tz` never breaks Google sign-in.
+  - Added comprehensive unit tests for `createWindowsBrowserPeerGuard` + `opts.authorize` + live Windows Chrome E2E verification, and updated `references/redlines-and-checklist.md`.
+
 ## [1.5.3] - 2026-12-27
 
 ### Isolated Browser & OAuth Hardening

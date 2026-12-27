@@ -39,8 +39,11 @@ import os from 'node:os';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
-import { spawn, spawnSync } from 'node:child_process';
+import { spawn, spawnSync, execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
+
+const execFileAsync = promisify(execFile);
 
 // 可执行程序直接启动。仅批处理入口需要 cmd，禁止二次展开参数。
 export function spawnSafeCommand(bin, args, options = {}) {
@@ -401,7 +404,9 @@ export function createSocks5HttpBridge(upstreamUrl, opts = {}) {
   const allowedHosts = opts.allowedHosts ?? String(process.env.DEFENDER_EGRESS_ALLOWED_HOSTS || '').split(',').map(v => v.trim()).filter(Boolean);
   if (!Array.isArray(allowedHosts) || allowedHosts.some(v => typeof v !== 'string' || !/^(?:\*\.)?[a-z0-9.-]+$/i.test(v))) throw Error('Invalid allowed hosts');
   const dialFn = opts.dial || ((t) => connectThroughUpstream(up, t.host, t.port, connectTimeoutMs));
-  const authToken = makeBridgeToken();
+  const authorizeFn = typeof opts.authorize === 'function' ? opts.authorize : null;
+  const requireAuth = authorizeFn ? opts.requireAuth === true : opts.requireAuth !== false;
+  const authToken = requireAuth ? makeBridgeToken() : '';
 
   const clients = new Set();
   const activeTunnels = new Set();
@@ -446,9 +451,18 @@ export function createSocks5HttpBridge(upstreamUrl, opts = {}) {
       client.end('HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\nRetry-After: 1\r\n\r\n');
       return;
     }
-    if (!authMatches(req.headers['proxy-authorization'], authToken)) {
+    if (requireAuth && !authMatches(req.headers['proxy-authorization'], authToken)) {
       client.end('HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm="claude-defender-loopback"\r\nConnection: close\r\n\r\n');
       return;
+    }
+    if (authorizeFn) {
+      let allowed = false;
+      try { allowed = (await authorizeFn(client)) === true; } catch { /* Fail-Closed */ }
+      if (client.destroyed || client.writableEnded) return;
+      if (!allowed) {
+        client.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+        return;
+      }
     }
     let target;
     try {
@@ -556,6 +570,118 @@ export function createSocks5HttpBridge(upstreamUrl, opts = {}) {
 }
 
 export const IANA_TZ_RE = /^[A-Za-z0-9_+-]+(?:\/[A-Za-z0-9_+-]+){1,2}$/;
+
+const WIN_PEER_KNOWN_MS = 5 * 60_000;
+const WIN_PEER_SLACK_MS = 5000;
+
+async function winTcpConnections() {
+  const netstat = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'netstat.exe');
+  const { stdout } = await execFileAsync(netstat, ['-ano', '-p', 'TCP'], {
+    windowsHide: true,
+    timeout: 10000,
+    maxBuffer: 16 * 1024 * 1024,
+  });
+  const table = new Map();
+  for (const m of stdout.matchAll(/^\s*TCP\s+(\S+)\s+(\S+)\s.*?(\d+)\s*$/gm)) {
+    table.set(`${m[1]}>${m[2]}`, Number(m[3]));
+  }
+  return table;
+}
+
+async function winProcessTree() {
+  const psExe = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+  const script = "$ErrorActionPreference='Stop'; Get-CimInstance Win32_Process -Property ProcessId,ParentProcessId,CreationDate | " +
+    "Where-Object { $_.CreationDate } | ForEach-Object { '{0} {1} {2}' -f $_.ProcessId,$_.ParentProcessId,([DateTimeOffset]$_.CreationDate).ToUnixTimeMilliseconds() }";
+  const { stdout } = await execFileAsync(psExe, ['-NoProfile', '-NonInteractive', '-Command', script], {
+    windowsHide: true,
+    timeout: 25000,
+    maxBuffer: 16 * 1024 * 1024,
+  });
+  const table = new Map();
+  for (const m of stdout.matchAll(/^(\d+) (\d+) (\d+)\s*$/gm)) {
+    table.set(Number(m[1]), { parent: Number(m[2]), at: Number(m[3]) });
+  }
+  return table;
+}
+
+function coalesceAsync(query) {
+  let running = null;
+  let next = null;
+  const start = () => {
+    const job = query();
+    running = job;
+    const clear = () => { if (running === job) running = null; };
+    job.then(clear, clear);
+    return job;
+  };
+  return () => {
+    if (!running) return start();
+    next ||= running.then(() => {}, () => {}).then(() => { next = null; return start(); });
+    return next;
+  };
+}
+
+/**
+ * Windows zero-CDP loopback peer verifier (Fail-Closed):
+ * Authorizes ONLY connections originating from browser process trees spawned by claude-defender,
+ * verified via Windows TCP table (`netstat -ano -p TCP`) + `Win32_Process` parent chain and
+ * monotonic `CreationDate` checks (defeating PID reuse). Allows Chrome/Edge to run without
+ * `--remote-debugging-pipe` so Google OAuth (`accounts.google.com`) sees a 100% normal browser.
+ */
+export function createWindowsBrowserPeerGuard({
+  connections = winTcpConnections,
+  processes = winProcessTree,
+  now = Date.now,
+} = {}) {
+  const roots = new Map(); // pid -> { at, ended }
+  const known = new Map(); // pid -> expiresAt
+  const checking = new Map(); // pid -> Promise<boolean>
+  const getTable = coalesceAsync(connections);
+  const getTree = coalesceAsync(processes);
+
+  function belongs(all, pid) {
+    for (let me = all.get(pid), id = pid, hops = 0; me && hops < 16; hops++) {
+      const own = roots.get(id);
+      if (own && Math.abs(me.at - own.at) <= WIN_PEER_SLACK_MS) return true;
+      const up = roots.get(me.parent);
+      const parent = all.get(me.parent);
+      // Tolerate Chromium self-restart / updater handoff right after root exit
+      if (up?.ended && me.at >= up.at - WIN_PEER_SLACK_MS && me.at <= up.ended + 1000) return true;
+      if (!parent || parent.at > me.at) return false;
+      id = me.parent;
+      me = parent;
+    }
+    return false;
+  }
+
+  return {
+    add(child) {
+      if (!Number.isSafeInteger(child?.pid) || child.pid <= 0) return;
+      const own = { at: now(), ended: 0 };
+      roots.set(child.pid, own);
+      known.clear();
+      child.once?.('exit', () => { own.ended = now(); });
+    },
+    async allow(socket) {
+      const { remoteAddress, remotePort, localAddress, localPort } = socket || {};
+      if (!roots.size || !remotePort || !localPort) return false;
+      const key = `${remoteAddress}:${remotePort}>${localAddress}:${localPort}`;
+      const pid = (await getTable()).get(key);
+      if (!pid) return false;
+      if (known.get(pid) > now()) return true;
+      if (!checking.has(pid)) {
+        const job = getTree().then((all) => {
+          const ok = belongs(all, pid);
+          if (ok) known.set(pid, now() + WIN_PEER_KNOWN_MS);
+          else known.delete(pid);
+          return ok;
+        }).finally(() => checking.delete(pid));
+        checking.set(pid, job);
+      }
+      return checking.get(pid);
+    },
+  };
+}
 
 /**
  * Attach to an isolated Chromium/Chrome/Edge process launched with `--remote-debugging-pipe`

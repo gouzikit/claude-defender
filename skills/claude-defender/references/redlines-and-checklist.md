@@ -82,11 +82,14 @@
 - **根因**：真实民宅宽带上游路由器常直接拦截入站 `22` 端口；且 Ubuntu 24.04 使用 `systemd` `ssh.socket` 激活，仅修改 `sshd_config` 的 `Port` 往往不生效。
 - **解法**：通过面板 noVNC 写入 `/etc/systemd/system/ssh.socket.d/override.conf` 迁至高位 IPv4 端口（如 `22443`），用 **`01-claude-defender.conf`**（利用 First-Match-Wins 压过镜像默认 `10-*` 配置）开启纯密钥认证 + 零 Shell 权限转发用户（`restrict,port-forwarding` + `/usr/sbin/nologin`），详见 [ip-selection-and-audit.md](ip-selection-and-audit.md)。
 
-### 10. 隔离浏览器登录报 OAuth 不一致（`State mismatch`）、Cloudflare 407 卡死或 Windows 时区不对齐
+### 10. 隔离浏览器登录报 OAuth 不一致（`State mismatch`）、Google 提示“此浏览器可能不安全”、Cloudflare 407 或回调失败
 - **根因**：
-  1. Windows 上 Chromium **忽略 `env.TZ`**，直接读系统 Win32 时区，导致混排美东/美西号时出口 IP 与浏览器 `Intl` 时区割裂；
-  2. Cloudflare Turnstile 与 Google OAuth 弹窗运行在独立进程 iframe（OOPIF）或 Worker 中，CDP 仅监听顶层 `page` 会漏掉子目标的 `Fetch.authRequired`，卡在 HTTP 407；
-  3. `--host-resolver-rules` 若漏掉 `EXCLUDE ::1`，Windows 上 `localhost` 优先走 IPv6 回环时会阻断 OAuth 回调；
-  4. 连点两次登录或未关旧窗口（含 Chrome 后台托盘残留锁住 `lockfile`），会导致两套 OAuth `state` 互相覆盖或复用旧出口。
-- **解法**：使用 `claude-defender.mjs browser --slot <name> --strict --auto-tz`（v1.5.3+ 已内置 `--remote-debugging-pipe` 递归挂载 `page`/`iframe`/`service_worker`/`worker` + `Emulation.setTimezoneOverride` + `EXCLUDE ::1` + `--disable-background-mode --disable-sync --force-webrtc-ip-handling-policy=disable_non_proxied_udp` + 含账密/SOCKS5H 自动本地认证桥接）；并确保每个槽位一次只开一个登录流程。
+  1. **Google OAuth 拦截调试通道**：浏览器一旦带 `--remote-debugging-pipe` 等远程调试通道，`accounts.google.com` 会将其判为自动化控制并拒绝登录；
+  2. **OOPIF / Worker 407 卡死**：在使用 CDP 鉴权的系统上，Cloudflare Turnstile 与 OAuth 弹窗运行在独立进程 iframe（OOPIF）或 Worker 中，只监听顶层 `page` 会漏掉子目标的 `Fetch.authRequired`；
+  3. **IPv6 `::1` 与回调收尾**：`--host-resolver-rules` 漏掉 `EXCLUDE ::1` 时 Windows `localhost` 走 IPv6 回环会阻断回调；且官方 CLI 报登录后若立刻强杀进程，浏览器会停在「localhost 拒绝连接」（应延迟 2–3 秒再结束）；
+  4. **后台残留与并发串号**：Chrome `background_mode` 或 Edge `Startup Boost` 关窗后常驻锁住 `lockfile`，以及连点两次登录触发两套 `state` 互相覆盖。
+- **解法**：
+  - 使用 `claude-defender.mjs browser --slot <name> --strict`（v1.5.4+）：Windows 上默认**不挂 `--remote-debugging-pipe`**，带账密 / `socks5h://` 代理自动走 **`netstat` + `Win32_Process` 进程树按连接放行**（非本浏览器进程一律 `403 Forbidden`，浏览器本身 100% 为普通 Chrome/Edge、`navigator.webdriver === false`，完美通过 Google / Claude / Codex / 反重力登录）；
+  - 仅在非 Google 站点需要单窗口覆盖 Windows 时区时，才显式传 `--cdp-tz`；
+  - 已内置 `EXCLUDE ::1`、`--disable-background-mode`、`--disable-features=msEdgeStartupBoost`、`--disable-sync`、`--force-webrtc-ip-handling-policy=disable_non_proxied_udp` 与 `Local State` 禁用后台常驻/启动增强。
 
