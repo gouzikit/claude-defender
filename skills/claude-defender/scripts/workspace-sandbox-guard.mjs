@@ -287,21 +287,24 @@ export function resolveCanonical(targetPath, cwd, homeDir = os.homedir()) {
 
   const abs = path.isAbsolute(raw) ? path.resolve(raw) : path.resolve(cwd || process.cwd(), raw);
 
-  // Walk up until an existing ancestor is found, then realpath it and re-append the non-existent tail
+  // Walk up until an existing ancestor is found, then realpath it and re-append the non-existent tail.
+  // Fail-Closed on non-ENOENT errors (e.g. EACCES/ELOOP) or dangling symlinks so uninspectable paths never bypass containment.
   const tail = [];
   let cur = abs;
   for (let guard = 0; guard < 64; guard++) {
     try {
       const real = fs.realpathSync(cur);
       return tail.length ? path.join(real, ...tail.reverse()) : real;
-    } catch {
+    } catch (err) {
+      if (err?.code !== 'ENOENT') throw err;
+      if (fs.lstatSync(cur, { throwIfNoEntry: false })?.isSymbolicLink()) throw err;
       const parent = path.dirname(cur);
-      if (parent === cur) return abs;
+      if (parent === cur) throw err;
       tail.push(path.basename(cur));
       cur = parent;
     }
   }
-  return abs;
+  throw new Error('Too many unresolved path components');
 }
 
 export function isInsideDir(targetPath, rootDir) {
@@ -329,8 +332,10 @@ function isOtherAccountDir(canonicalPath, activeConfigDir, homeDir) {
   const homeNorm = toPosixNorm(resolveCanonical(homeDir, homeDir, homeDir));
   const activeNorm = toPosixNorm(activeConfigDir);
 
-  // Block any ~/.codex*
-  if (norm === `${homeNorm}/.codex` || norm.startsWith(`${homeNorm}/.codex/`)) return true;
+  // Block any ~/.codex, named ~/.codex-*, and ~/.agy-homes (even under wide read-only allowlists)
+  if (norm.startsWith(`${homeNorm}/`) && /^(?:\.codex(?:-[^/]*)?|\.agy-homes)(?:\/|$)/i.test(norm.slice(homeNorm.length + 1))) {
+    return true;
+  }
 
   // Check ~/.claude* under homeDir
   if (norm.startsWith(`${homeNorm}/.claude`)) {
@@ -826,7 +831,9 @@ export function evaluateToolCall(event, policy, { env = process.env, homeDir = o
     for (const rawTarget of candidates) {
       const syntax = pathSyntaxError(rawTarget);
       if (syntax) return { allow: false, reason: `${toolName} path rejected: ${syntax}` };
-      const resolved = resolveCanonical(rawTarget, ctx.currentCwd, homeDir);
+      let resolved;
+      try { resolved = resolveCanonical(rawTarget, ctx.currentCwd, homeDir); }
+      catch (err) { return { allow: false, reason: `${toolName} path could not be verified safely: ${err.code || err.message}` }; }
       const hardDeny = isHardDeniedPath(resolved, {
         activeConfigDir: ctx.configDir,
         homeDir,

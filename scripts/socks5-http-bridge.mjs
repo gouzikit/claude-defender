@@ -573,6 +573,7 @@ export const IANA_TZ_RE = /^[A-Za-z0-9_+-]+(?:\/[A-Za-z0-9_+-]+){1,2}$/;
 
 const WIN_PEER_KNOWN_MS = 5 * 60_000;
 const WIN_PEER_SLACK_MS = 5000;
+const WIN_PEER_GRACE_MS = 15_000;
 
 async function winTcpConnections() {
   const netstat = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'netstat.exe');
@@ -633,20 +634,39 @@ export function createWindowsBrowserPeerGuard({
   processes = winProcessTree,
   now = Date.now,
 } = {}) {
-  const roots = new Map(); // pid -> { at, ended }
-  const known = new Map(); // pid -> expiresAt
-  const checking = new Map(); // pid -> Promise<boolean>
+  const roots = new Map(); // pid -> { at, started, ended }
+  const known = new Map(); // pid -> { at, until }
   const getTable = coalesceAsync(connections);
   const getTree = coalesceAsync(processes);
+
+  function retire(pid, own) {
+    if (roots.get(pid) !== own) return;
+    roots.delete(pid);
+    known.clear();
+  }
+
+  function prune() {
+    const t = now();
+    for (const [pid, own] of roots) {
+      if (own.ended && t - own.ended >= WIN_PEER_GRACE_MS) retire(pid, own);
+    }
+    for (const [pid, item] of known) {
+      if (item.until <= t) known.delete(pid);
+    }
+  }
 
   function belongs(all, pid) {
     for (let me = all.get(pid), id = pid, hops = 0; me && hops < 16; hops++) {
       const own = roots.get(id);
-      if (own && Math.abs(me.at - own.at) <= WIN_PEER_SLACK_MS) return true;
+      if (own) {
+        if (own.ended || Math.abs(me.at - own.at) > WIN_PEER_SLACK_MS) return false;
+        own.started ??= me.at;
+        return own.started === me.at;
+      }
       const up = roots.get(me.parent);
       const parent = all.get(me.parent);
-      // Tolerate Chromium self-restart / updater handoff right after root exit
-      if (up?.ended && me.at >= up.at - WIN_PEER_SLACK_MS && me.at <= up.ended + 1000) return true;
+      // Tolerate Chromium self-restart / updater handoff only when original root exited and its PID was not reused
+      if (up?.ended) return !parent && me.at >= (up.started ?? up.at - WIN_PEER_SLACK_MS) && me.at <= up.ended;
       if (!parent || parent.at > me.at) return false;
       id = me.parent;
       me = parent;
@@ -657,28 +677,33 @@ export function createWindowsBrowserPeerGuard({
   return {
     add(child) {
       if (!Number.isSafeInteger(child?.pid) || child.pid <= 0) return;
-      const own = { at: now(), ended: 0 };
+      const own = { at: now(), started: undefined, ended: 0 };
       roots.set(child.pid, own);
       known.clear();
-      child.once?.('exit', () => { own.ended = now(); });
+      child.once?.('exit', () => {
+        own.ended = now();
+        known.clear();
+        setTimeout(() => retire(child.pid, own), WIN_PEER_GRACE_MS).unref();
+      });
     },
     async allow(socket) {
+      prune();
       const { remoteAddress, remotePort, localAddress, localPort } = socket || {};
       if (!roots.size || !remotePort || !localPort) return false;
       const key = `${remoteAddress}:${remotePort}>${localAddress}:${localPort}`;
       const pid = (await getTable()).get(key);
       if (!pid) return false;
-      if (known.get(pid) > now()) return true;
-      if (!checking.has(pid)) {
-        const job = getTree().then((all) => {
-          const ok = belongs(all, pid);
-          if (ok) known.set(pid, now() + WIN_PEER_KNOWN_MS);
-          else known.delete(pid);
-          return ok;
-        }).finally(() => checking.delete(pid));
-        checking.set(pid, job);
-      }
-      return checking.get(pid);
+      // Always verify the live process creation timestamp against cached { at, until } to defeat PID reuse
+      const all = await getTree();
+      prune();
+      const at = all.get(pid)?.at;
+      const saved = known.get(pid);
+      if (!Number.isFinite(at) || at <= 0 || !roots.size) return false;
+      if (saved && saved.until > now()) return saved.at === at;
+      known.delete(pid);
+      if (!belongs(all, pid)) return false;
+      known.set(pid, { at, until: now() + WIN_PEER_KNOWN_MS });
+      return true;
     },
   };
 }

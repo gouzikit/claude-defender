@@ -1423,13 +1423,22 @@ test('v1.5.4 createWindowsBrowserPeerGuard & bridge authorize: allows browser de
   assert.equal(await guard.allow({ remoteAddress: '127.0.0.1', remotePort: 50002, localAddress: '127.0.0.1', localPort: 41000 }), false);
   assert.equal(await guard.allow({ remoteAddress: '127.0.0.1', remotePort: 50003, localAddress: '127.0.0.1', localPort: 41000 }), false);
 
-  // Browser self-restart right after root exits -> tolerated within 1000ms window
+  // Browser self-restart spawned before root exits (and root PID not reused) -> allowed within 15s grace, pruned after 15s
   clock = 101_000;
   exitCb();
   procs.delete(2000);
-  procs.set(2500, { parent: 2000, at: 101_500 });
+  procs.set(2500, { parent: 2000, at: 100_900 });
   conns.set('127.0.0.1:50004>127.0.0.1:41000', 2500);
   assert.equal(await guard.allow({ remoteAddress: '127.0.0.1', remotePort: 50004, localAddress: '127.0.0.1', localPort: 41000 }), true);
+
+  // PID reuse on cached PID 2500 with a newer creation timestamp -> REJECTED even within 5-minute cache window
+  procs.set(2500, { parent: 100, at: 102_000 });
+  assert.equal(await guard.allow({ remoteAddress: '127.0.0.1', remotePort: 50004, localAddress: '127.0.0.1', localPort: 41000 }), false);
+
+  // After 15s grace expires, ended root record is pruned and no longer authorizes children
+  clock = 117_000;
+  procs.set(2500, { parent: 2000, at: 100_900 });
+  assert.equal(await guard.allow({ remoteAddress: '127.0.0.1', remotePort: 50004, localAddress: '127.0.0.1', localPort: 41000 }), false);
 
   // Bridge authorize integration: allowed socket gets 200, rejected socket gets 403 (no 407 Basic auth prompt)
   let allowSocket = false;
@@ -1458,4 +1467,51 @@ test('v1.5.4 createWindowsBrowserPeerGuard & bridge authorize: allows browser de
   assert.match(await ask(), /^HTTP\/1\.1 403 Forbidden/);
   allowSocket = true;
   assert.match(await ask(), /^HTTP\/1\.1 200 Connection Established/);
+});
+
+test('v1.5.5 deep browser env sanitization and sandbox cross-account .codex-*/.agy-homes protection', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cd-v155-'));
+  try {
+    // 1. Browser launch spec strips sensitive host env vars while preserving benign vars
+    const spec = buildIsolatedBrowserLaunchSpec({
+      userDataDir: tmp,
+      proxyServer: 'http://127.0.0.1:7904',
+      isLoopbackProxy: true,
+      url: 'https://claude.ai',
+      platform: 'win32',
+      baseEnv: {
+        ANTHROPIC_API_KEY: 'sk-ant-secret',
+        OPENAI_API_KEY: 'sk-openai-secret',
+        CLAUDE_CODE_OAUTH_TOKEN: 'tok',
+        CODEX_HOME: '/tmp/codex',
+        SSH_AUTH_SOCK: '/tmp/ssh.sock',
+        MY_CUSTOM_SECRET: 'hidden',
+        NODE_OPTIONS: '--require /tmp/inject.js',
+        SYSTEMROOT: 'C:\\Windows',
+      },
+    });
+    for (const k of ['ANTHROPIC_API_KEY', 'OPENAI_API_KEY', 'CLAUDE_CODE_OAUTH_TOKEN', 'CODEX_HOME', 'SSH_AUTH_SOCK', 'MY_CUSTOM_SECRET', 'NODE_OPTIONS']) {
+      assert.equal(spec.env[k], undefined, `expected ${k} to be stripped`);
+    }
+    assert.equal(spec.env.SYSTEMROOT, 'C:\\Windows');
+
+    // 2. Workspace sandbox blocks named ~/.codex-* and ~/.agy-homes even under a broad read-only allowlist
+    const work = path.join(tmp, 'proj');
+    const codex2 = path.join(tmp, '.codex-work');
+    const agyHomes = path.join(tmp, '.agy-homes', 'slot2');
+    for (const d of [work, codex2, agyHomes]) fs.mkdirSync(d, { recursive: true });
+    fs.writeFileSync(path.join(codex2, 'auth.json'), '{}');
+    fs.writeFileSync(path.join(agyHomes, 'token'), '{}');
+
+    const policy = { version: 1, mode: 'cwd', allowSkillDirs: true, extraReadOnlyRoots: [tmp] };
+    const evalRead = (file) => evaluateToolCall(
+      { tool_name: 'Read', tool_input: { file_path: file }, cwd: work },
+      policy,
+      { env: { CLAUDE_CONFIG_DIR: path.join(tmp, '.claude') }, homeDir: tmp },
+    );
+    assert.equal(evalRead(path.join(codex2, 'auth.json')).allow, false);
+    assert.equal(evalRead(path.join(agyHomes, 'token')).allow, false);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });

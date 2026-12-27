@@ -119,8 +119,16 @@
    X11Forwarding no
    ClientAliveInterval 15
    ClientAliveCountMax 4
+
+   # 转发专用账户进一步锁死最小权限：仅允许正向本地出站转发，禁止反向监听、Agent 转发与 Unix Socket 转发
+   Match User proxyclient
+       AllowTcpForwarding local
+       PermitListen none
+       AllowAgentForwarding no
+       AllowStreamLocalForwarding no
+       X11Forwarding no
    ```
-   变更前务必先在确认新私钥免密登录成功后再关闭密码登录，并执行 `sshd -t && systemctl daemon-reload && systemctl restart ssh.socket`。
+   变更前务必先在确认新私钥免密登录成功后再关闭密码登录，并执行 `sshd -t && systemctl daemon-reload && systemctl reload ssh`（避免中断当前 root 管理连接），再用 `sshd -T -C user=proxyclient | grep -E 'forwarding|permitlisten'` 验收转发账户权限确实收紧为 `allowtcpforwarding local` / `permitlisten none` / `allowagentforwarding no` / `allowstreamlocalforwarding no`。
 
 ### 3. 零 Shell 权限的专用代理转发账户（最小权限原则）
 不要把 `root` 私钥塞进代理客户端！为 Clash Verge Rev / Mihomo `type: "ssh"` 单独创建无 Shell 权限的受限账户（例如 `proxyclient`）：

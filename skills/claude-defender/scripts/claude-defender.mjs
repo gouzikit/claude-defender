@@ -1537,7 +1537,7 @@ export function buildIsolatedBrowserLaunchSpec({
   // Use `--cdp-tz` explicitly when per-window Windows timezone override is needed on non-Google sites.
   const useCdp = Boolean((bridged && platform !== 'win32') || (cleanTz && cdpTz));
   const env = Object.fromEntries(
-    Object.entries(baseEnv).filter(([k]) => !/^(?:(?:https?|all|no)_proxy|DEFENDER_UPSTREAM_PROXY)$/i.test(k)),
+    Object.entries(baseEnv).filter(([k]) => !/^(?:(?:https?|all|no)_proxy$|DEFENDER_UPSTREAM_PROXY$|VPSC_|ANTHROPIC_|OPENAI_|CLAUDE_CODE_|CODEX_|SSH_|GIT_|NODE_OPTIONS$)|(?:TOKEN|PASSWORD|PRIVATE_KEY|SECRET|API_KEY)(?:$|_)/i.test(k)),
   );
   if (cleanTz) env.TZ = cleanTz;
   const args = [

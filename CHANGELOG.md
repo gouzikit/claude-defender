@@ -2,6 +2,14 @@
 
 All notable changes to **Claude Defender** are documented in this file.
 
+## [1.5.5] - 2026-12-27
+
+### Red-Team Security Hardening
+- **Anti-PID-Reuse Peer Guard (`scripts/socks5-http-bridge.mjs`)**: Bound `createWindowsBrowserPeerGuard` cache entries to process creation timestamps (`{ at, until }`) verified on every connection snapshot, locked root start time (`own.started`), cleared `known` cache immediately on root exit, pruned exited root records after 15s (`WIN_PEER_GRACE_MS`), and required `!parent` on ended-root restart handoff.
+- **Deep Browser Env Sanitization (`scripts/claude-defender.mjs`)**: Expanded `buildIsolatedBrowserLaunchSpec` to strip `VPSC_*`, `ANTHROPIC_*`, `OPENAI_*`, `CLAUDE_CODE_*`, `CODEX_*`, `SSH_*`, `GIT_*`, `NODE_OPTIONS`, and `*TOKEN*` / `*PASSWORD*` / `*PRIVATE_KEY*` / `*SECRET*` / `*API_KEY*` before launching isolated Chrome/Edge.
+- **Workspace Sandbox Guard (`scripts/workspace-sandbox-guard.mjs`)**: Explicitly blocked named `~/.codex-*` and `~/.agy-homes` cross-account directories, and made `resolveCanonical` Fail-Closed on non-`ENOENT` errors (e.g. `EACCES`/`ELOOP`) and dangling symlinks.
+- **Residential VPS Least-Privilege SSH (`skills/claude-defender/references/ip-selection-and-audit.md`)**: Added `Match User proxyclient` (`AllowTcpForwarding local`, `PermitListen none`, `AllowAgentForwarding no`, `AllowStreamLocalForwarding no`, `X11Forwarding no`) + `sshd -T -C` verification to the `01-claude-defender.conf` blueprint.
+
 ## [1.5.4] - 2026-12-27
 
 ### Zero-CDP Windows Browser Isolation (Google OAuth Compatible)
