@@ -33,6 +33,7 @@
  */
 
 import net from 'node:net';
+import tls from 'node:tls';
 import http from 'node:http';
 import https from 'node:https';
 import os from 'node:os';
@@ -198,7 +199,72 @@ export function validateUpstreamTarget(authority, { allowPrivate = false } = {})
   return { host, port };
 }
 
-function connectViaHttpUpstream(up, targetHost, targetPort, timeoutMs = 15000) {
+export const RESERVED_FRONT_PORTS = new Set([...Array.from({ length: 15 }, (_, i) => 7890 + i), 17904]);
+const LOOPBACK_HOST_RE = /^(?:localhost|\[?::1\]?|127(?:\.\d{1,3}){3}|0\.0\.0\.0|\[?::(?:ffff:.*)?\]?)$/i;
+
+export function canUseFrontPort(port) {
+  const n = Number(port);
+  return Number.isInteger(n) && n >= 1024 && n <= 65535 && !RESERVED_FRONT_PORTS.has(n);
+}
+
+/**
+ * Open a first-hop CONNECT tunnel through a dedicated local AI-front port (e.g., 17897)
+ * to the user's dedicated residential upstream proxy. Never allows Clash daily ports (7890–7897)
+ * or slot line ports (7898–7904, 17904), and refuses loopback upstream targets to prevent loops.
+ */
+export function connectViaFrontPort(frontPort, upstreamHost, upstreamPort, timeoutMs = 15000) {
+  const port = Number(frontPort);
+  if (!canUseFrontPort(port)) {
+    return Promise.reject(new Error(`Invalid or reserved AI-front port: ${frontPort} (Clash daily/slot ports 7890-7904 & 17904 are forbidden)`));
+  }
+  if (!upstreamHost || LOOPBACK_HOST_RE.test(String(upstreamHost))) {
+    return Promise.reject(new Error('Refusing double-hop front relay to a loopback upstream address'));
+  }
+  return new Promise((resolve, reject) => {
+    const cleanHost = String(upstreamHost).replace(/^\[|\]$/g, '');
+    const target = `${net.isIPv6(cleanHost) ? `[${cleanHost}]` : cleanHost}:${upstreamPort}`;
+    let settled = false;
+    const req = http.request({
+      host: '127.0.0.1',
+      port,
+      method: 'CONNECT',
+      path: target,
+      headers: { Host: target },
+      agent: false,
+    });
+    const finish = (err, sock) => {
+      if (settled) {
+        if (sock) try { sock.destroy(); } catch { /* ignore */ }
+        return;
+      }
+      settled = true;
+      clearTimeout(timer);
+      if (err) {
+        try { req.destroy(); } catch { /* ignore */ }
+        reject(err);
+      } else {
+        resolve(sock);
+      }
+    };
+    const timer = setTimeout(() => finish(new Error(`Dedicated AI-front 127.0.0.1:${port} CONNECT timeout`)), timeoutMs);
+    req.once('error', (err) => finish(new Error(`Dedicated AI-front 127.0.0.1:${port} unreachable: ${err.code || err.message}`)));
+    req.once('response', (res) => {
+      res.destroy();
+      finish(new Error(`Dedicated AI-front 127.0.0.1:${port} refused relay (HTTP ${res.statusCode})`));
+    });
+    req.once('connect', (res, sock, head) => {
+      if (res.statusCode !== 200) {
+        try { sock.destroy(); } catch { /* ignore */ }
+        return finish(new Error(`Dedicated AI-front 127.0.0.1:${port} rejected CONNECT (HTTP ${res.statusCode})`));
+      }
+      if (head && head.length) sock.unshift(head);
+      finish(null, sock);
+    });
+    req.end();
+  });
+}
+
+function connectViaHttpUpstream(up, targetHost, targetPort, timeoutMs = 15000, preSock = null) {
   return new Promise((resolve, reject) => {
     let settled = false;
     const headers = {
@@ -209,13 +275,20 @@ function connectViaHttpUpstream(up, targetHost, targetPort, timeoutMs = 15000) {
       const token = Buffer.from(`${up.username}:${up.password}`, 'utf8').toString('base64');
       headers['Proxy-Authorization'] = `Basic ${token}`;
     }
-    const req = (up.protocol === 'https:' ? https : http).request({
+    const reqOpts = {
       host: up.host,
       port: up.port,
       method: 'CONNECT',
       path: `${targetHost}:${targetPort}`,
       headers,
-    });
+      agent: false,
+      ...(preSock ? {
+        createConnection: () => (up.protocol === 'https:'
+          ? tls.connect({ socket: preSock, servername: up.host })
+          : preSock),
+      } : {}),
+    };
+    const req = (up.protocol === 'https:' ? https : http).request(reqOpts);
     const finish = (err, socket, head) => {
       if (settled) return;
       settled = true;
@@ -247,7 +320,7 @@ function connectViaHttpUpstream(up, targetHost, targetPort, timeoutMs = 15000) {
  * Connect through a SOCKS5 / SOCKS5H upstream proxy using RFC 1928 + RFC 1929 auth.
  * Always sends ATYP=0x03 (domain name) for hostnames so DNS resolves remotely at the proxy.
  */
-function connectViaSocks5Upstream(up, targetHost, targetPort, timeoutMs = 15000) {
+function connectViaSocks5Upstream(up, targetHost, targetPort, timeoutMs = 15000, preSock = null) {
   return new Promise((resolve, reject) => {
     const hasAuth = Boolean(up.username || up.password);
     const userBuf = Buffer.from(up.username || '', 'utf8');
@@ -260,7 +333,7 @@ function connectViaSocks5Upstream(up, targetHost, targetPort, timeoutMs = 15000)
     let settled = false;
     let stage = 'greeting';
     let buf = Buffer.alloc(0);
-    const sock = net.createConnection({ host: up.host, port: up.port });
+    const sock = preSock || net.createConnection({ host: up.host, port: up.port });
 
     const cleanup = () => {
       clearTimeout(timer);
@@ -377,33 +450,48 @@ function connectViaSocks5Upstream(up, targetHost, targetPort, timeoutMs = 15000)
     const onClose = () => fail(new Error('SOCKS5 upstream closed unexpectedly'));
     const timer = setTimeout(() => fail(new Error('SOCKS5 upstream timeout')), timeoutMs);
 
+    const sendGreeting = () => {
+      const methods = hasAuth ? [0x00, 0x02] : [0x00];
+      sock.write(Buffer.from([0x05, methods.length, ...methods]));
+    };
     sock.on('data', onData);
     sock.once('error', onErr);
     sock.once('close', onClose);
-    sock.once('connect', () => {
-      const methods = hasAuth ? [0x00, 0x02] : [0x00];
-      sock.write(Buffer.from([0x05, methods.length, ...methods]));
+    if (preSock) sendGreeting();
+    else sock.once('connect', sendGreeting);
+  });
+}
+
+export function connectThroughUpstream(upstreamUrl, targetHost, targetPort, timeoutMs = 15000, { frontPort = 0 } = {}) {
+  const up = typeof upstreamUrl === 'string' ? parseUpstreamUrl(upstreamUrl) : upstreamUrl;
+  const secondHop = (sock) => (up.protocol === 'http:' || up.protocol === 'https:')
+    ? connectViaHttpUpstream(up, targetHost, targetPort, timeoutMs, sock)
+    : connectViaSocks5Upstream(up, targetHost, targetPort, timeoutMs, sock);
+  if (!frontPort) return secondHop(null);
+  const deadline = Date.now() + timeoutMs;
+  return connectViaFrontPort(frontPort, up.host, up.port, timeoutMs).then((preSock) => {
+    preSock.on('error', () => { /* handled by second-hop listeners */ });
+    const left = Math.max(1, deadline - Date.now());
+    return secondHop(preSock).catch((err) => {
+      try { preSock.destroy(); } catch { /* ignore */ }
+      throw err;
     });
   });
 }
 
-export function connectThroughUpstream(upstreamUrl, targetHost, targetPort, timeoutMs = 15000) {
-  const up = typeof upstreamUrl === 'string' ? parseUpstreamUrl(upstreamUrl) : upstreamUrl;
-  if (up.protocol === 'http:' || up.protocol === 'https:') {
-    return connectViaHttpUpstream(up, targetHost, targetPort, timeoutMs);
-  }
-  return connectViaSocks5Upstream(up, targetHost, targetPort, timeoutMs);
-}
-
 export function createSocks5HttpBridge(upstreamUrl, opts = {}) {
   const up = parseUpstreamUrl(upstreamUrl);
+  const frontPort = opts.frontPort ? Number(opts.frontPort) : 0;
+  if (frontPort && (!canUseFrontPort(frontPort) || LOOPBACK_HOST_RE.test(up.host))) {
+    throw new Error('Invalid frontPort or loopback upstream for double-hop bridge');
+  }
   const timeoutMs = Number.isInteger(Number(opts.timeoutMs)) && Number(opts.timeoutMs) > 0 ? Number(opts.timeoutMs) : 15000;
   const connectTimeoutMs = Number.isInteger(Number(opts.connectTimeoutMs)) && Number(opts.connectTimeoutMs) > 0 ? Number(opts.connectTimeoutMs) : timeoutMs;
   const idleTimeoutMs = Number.isInteger(Number(opts.idleTimeoutMs)) && Number(opts.idleTimeoutMs) > 0 ? Number(opts.idleTimeoutMs) : 60_000;
   const maxConnections = Number.isInteger(Number(opts.maxConnections)) && Number(opts.maxConnections) > 0 ? Number(opts.maxConnections) : 64;
   const allowedHosts = opts.allowedHosts ?? String(process.env.DEFENDER_EGRESS_ALLOWED_HOSTS || '').split(',').map(v => v.trim()).filter(Boolean);
   if (!Array.isArray(allowedHosts) || allowedHosts.some(v => typeof v !== 'string' || !/^(?:\*\.)?[a-z0-9.-]+$/i.test(v))) throw Error('Invalid allowed hosts');
-  const dialFn = opts.dial || ((t) => connectThroughUpstream(up, t.host, t.port, connectTimeoutMs));
+  const dialFn = opts.dial || ((t) => connectThroughUpstream(up, t.host, t.port, connectTimeoutMs, { frontPort }));
   const authorizeFn = typeof opts.authorize === 'function' ? opts.authorize : null;
   const requireAuth = authorizeFn ? opts.requireAuth === true : opts.requireAuth !== false;
   const authToken = requireAuth ? makeBridgeToken() : '';
@@ -832,6 +920,7 @@ function parseCliArgs(argv) {
     authFile: '',
     host: '127.0.0.1',
     port: 0,
+    frontPort: 0,
     timeoutMs: 15000,
     connectTimeoutMs: 15000,
     idleTimeoutMs: 60000,
@@ -854,6 +943,7 @@ function parseCliArgs(argv) {
     else if (a === '--auth-file') args.authFile = argv[++i] || '';
     else if (a === '--host') args.host = argv[++i] || '127.0.0.1';
     else if (a === '--port') args.port = Number(argv[++i] || 0);
+    else if (a === '--front-port') args.frontPort = Number(argv[++i] || 0);
     else if (a === '--timeout-ms') args.timeoutMs = Number(argv[++i] || 15000);
     else if (a === '--connect-timeout-ms') args.connectTimeoutMs = Number(argv[++i] || args.timeoutMs);
     else if (a === '--idle-timeout-ms') args.idleTimeoutMs = Number(argv[++i] || 60000);
@@ -878,6 +968,7 @@ Options:
   --upstream <url>       Upstream proxy URL without credentials
   --upstream-file <path> Read upstream URL from first non-comment line of a private 0600 file
   --port <num>           Local loopback port to bind (default: 0 = ephemeral in --exec mode, 18080 in daemon)
+  --front-port <num>     Dedicated local AI-front loopback port (e.g. 17897) for double-hop dial (forbids 7890-7904/17904)
   --host <addr>          Loopback bind host (default: 127.0.0.1)
   --timeout-ms <ms>      Upstream dial timeout in ms (default: 15000)
   --connect-timeout-ms <ms>  Local/upstream connection timeout (default: 15000)
@@ -918,6 +1009,7 @@ async function main() {
   let child = null;
   let fatal = false;
   const bridge = createSocks5HttpBridge(upstream, {
+    frontPort: args.frontPort,
     timeoutMs: args.timeoutMs, connectTimeoutMs: args.connectTimeoutMs,
     idleTimeoutMs: args.idleTimeoutMs, maxConnections: args.maxConnections,
     onFatal: () => { fatal = true; process.exitCode = 1; },

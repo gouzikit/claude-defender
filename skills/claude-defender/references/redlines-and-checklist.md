@@ -91,5 +91,15 @@
 - **解法**：
   - 使用 `claude-defender.mjs browser --slot <name> --strict`（v1.5.4+）：Windows 上默认**不挂 `--remote-debugging-pipe`**，带账密 / `socks5h://` 代理自动走 **`netstat` + `Win32_Process` 进程树按连接放行**（非本浏览器进程一律 `403 Forbidden`，浏览器本身 100% 为普通 Chrome/Edge、`navigator.webdriver === false`，完美通过 Google / Claude / Codex / 反重力登录）；
   - 仅在非 Google 站点需要单窗口覆盖 Windows 时区时，才显式传 `--cdp-tz`；
-  - 已内置 `EXCLUDE ::1`、`--disable-background-mode`、`--disable-features=msEdgeStartupBoost`、`--disable-sync`、`--force-webrtc-ip-handling-policy=disable_non_proxied_udp` 与 `Local State` 禁用后台常驻/启动增强。
+  - 已内置 `EXCLUDE ::1`、`--disable-background-mode`、`--disable-features=msEdgeStartupBoost`、`--disable-sync`、`--force-webrtc-ip-handling-policy=disable_non_proxied_udp` 与 `Local State` 禁用后台常驻/启动增强；
+  - 若在桌面端自动化打开 OAuth 授权页（RFC 9700），优先经一次性本地短链（`http://127.0.0.1:<port>/go/<nonce>` 首次 `302`、重复 `410`）跳转，避免 `state`/`code_challenge` 落入进程 `argv`，回调完成后抹除 URL 查询参数。
+
+### 11. 国内直连住宅代理不通：为什么「借道日常 Clash :7897」危险，而「单一 AI 专用前置端口」更干净？
+- **根因**：
+  1. 日常 `:7897` / TUN 常挂香港/新加坡或自动测速节点，随时切换就会打断 AI 长连接并诱发用户切回平时浏览器重试；
+  2. 将每条住宅代理账密写进 Clash `Script.js` 维护成本高且动了日常 DNS/分流规则。
+- **最优解法（二选一）**：
+  - **推荐主力**：使用海外独立 VPS 执行机直连住宅出口（零 Clash、零机场中转）；
+  - **纯本机最简架构**：只在 Clash `Script.js` 末尾非侵入追加 **1 个独立 AI 专用前置端口**（如 `17897`，`udp: false`，排除港/中节点，不动日常规则，修改前走「SHA-256 校验 → `COPYFILE_EXCL` 备份 → 空 VM 沙箱前后字段比对 → 原子替换」），住宅代理账密绝不写入 Clash，改由本地 `socks5-http-bridge.mjs --front-port 17897 --upstream-file <0600-file>` 做两跳嵌套拨号（严禁使用 `7890–7904` 或 `17904`）。
+  - **协议诚实告知**：普通 `http://`/`socks5://` 代理在第一跳中转时握手本身不加密；追求端到端防中转嗅探请选用 `https://` 住宅代理、海外 VPS 或原生真家宽 SSH 专线。
 

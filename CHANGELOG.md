@@ -2,6 +2,16 @@
 
 All notable changes to **Claude Defender** are documented in this file.
 
+## [1.6.0] - 2026-12-27
+
+### Dedicated AI-Front Double-Hop & Flagship Release Consolidation (`v1.5.2` → `v1.6.0`)
+- **Single Dedicated AI-Front Port Double-Hop (`scripts/socks5-http-bridge.mjs`)**:
+  - Added `canUseFrontPort`, `connectViaFrontPort`, `frontPort` option on `connectThroughUpstream` / `createSocks5HttpBridge`, and CLI `--front-port <num>`.
+  - Strictly forbids Clash daily ports (`7890–7897`), slot line ports (`7898–7904`, `17904`), and loopback upstreams; keeps residential proxy credentials completely out of Clash `Script.js` while failing closed (`502`) if the second-hop residential proxy fails (never falls back to the transit port's exit IP).
+- **Field Playbook & Landing Page Refresh (`README.md`, `README.en.md`, `references/redlines-and-checklist.md`)**:
+  - Documented why a single non-invasive AI-front port beats borrowing `:7897` or embedding residential credentials in Clash, honest plaintext `http://`/`socks5://` transit boundaries (`https://` / Overseas VPS / Native SSH preferred), RFC 9700 one-shot OAuth short-URL hygiene, and 4-step atomic script patching.
+- **Full `v1.6.0` Release Rollup** (since `v1.5.1`): Combines exit-IP verification & native residential VPS SSH onboarding (`v1.5.2`), recursive OOPIF CDP & browser isolation (`v1.5.3`), Windows zero-CDP PID-tree auth for Google OAuth (`v1.5.4`), anti-PID-reuse & `.codex-*/.agy-homes` sandbox hardening (`v1.5.5`), and single AI-front double-hop (`v1.6.0`).
+
 ## [1.5.5] - 2026-12-27
 
 ### Red-Team Security Hardening

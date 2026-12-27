@@ -49,6 +49,8 @@ import {
   createSocks5HttpBridge,
   attachBrowserCdp,
   createWindowsBrowserPeerGuard,
+  canUseFrontPort,
+  connectThroughUpstream,
 } from './socks5-http-bridge.mjs';
 
 import {
@@ -1514,4 +1516,82 @@ test('v1.5.5 deep browser env sanitization and sandbox cross-account .codex-*/.a
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test('v1.6.0 dedicated AI-front double-hop rejects daily/slot ports and tunnels second-hop SOCKS5H without fallback', async (t) => {
+  const http = await import('node:http');
+  // 1. Port validation: forbids Clash daily 7890-7897, slot 7898-7904, 17904, and accepts 17897
+  for (const bad of [0, 80, 7890, 7897, 7898, 7904, 17904, 70000]) assert.equal(canUseFrontPort(bad), false, String(bad));
+  assert.equal(canUseFrontPort(17897), true);
+  assert.throws(() => createSocks5HttpBridge('socks5h://u:p@203.0.113.10:1080', { frontPort: 7897 }), /Invalid frontPort/);
+  assert.throws(() => createSocks5HttpBridge('socks5h://u:p@127.0.0.1:1080', { frontPort: 17897 }), /loopback upstream/);
+
+  // 2. Live 2-hop test: dedicated local AI-front HTTP CONNECT -> mock second-hop authenticated SOCKS5H -> target
+  const frontSeen = [];
+  const socksSeen = [];
+  let rejectSocksAuth = false;
+
+  const frontSrv = http.default.createServer();
+  frontSrv.on('connect', (req, clientSock) => {
+    frontSeen.push(req.url);
+    clientSock.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+    // Inside the first-hop tunnel, act as the second-hop authenticated SOCKS5H residential proxy!
+    let stage = 'greet';
+    let buf = Buffer.alloc(0);
+    clientSock.on('data', (chunk) => {
+      buf = Buffer.concat([buf, chunk]);
+      if (stage === 'greet' && buf.length >= 3) {
+        buf = Buffer.alloc(0);
+        stage = 'auth';
+        clientSock.write(Buffer.from([0x05, 0x02]));
+      } else if (stage === 'auth' && buf.length >= 2) {
+        const uLen = buf[1];
+        if (buf.length < 3 + uLen) return;
+        const pLen = buf[2 + uLen];
+        if (buf.length < 3 + uLen + pLen) return;
+        const u = buf.subarray(2, 2 + uLen).toString('utf8');
+        const p = buf.subarray(3 + uLen, 3 + uLen + pLen).toString('utf8');
+        buf = Buffer.alloc(0);
+        if (rejectSocksAuth || u !== 'resuser' || p !== 'respass') {
+          clientSock.end(Buffer.from([0x01, 0x01]));
+          return;
+        }
+        stage = 'connect';
+        clientSock.write(Buffer.from([0x01, 0x00]));
+      } else if (stage === 'connect' && buf.length >= 5) {
+        const hLen = buf[4];
+        if (buf.length < 7 + hLen) return;
+        socksSeen.push(buf.subarray(5, 5 + hLen).toString('utf8') + ':' + buf.readUInt16BE(5 + hLen));
+        buf = Buffer.alloc(0);
+        stage = 'open';
+        clientSock.write(Buffer.from([0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0]));
+      } else if (stage === 'open' && buf.toString('utf8').includes('PING')) {
+        clientSock.end('SECOND_HOP_OK');
+      }
+    });
+  });
+  await new Promise((r) => frontSrv.listen(0, '127.0.0.1', r));
+  t.after(() => { frontSrv.closeAllConnections?.(); frontSrv.close(); });
+  const frontPort = frontSrv.address().port;
+
+  // Hop 1 only sees residential proxy host:port; hop 2 receives target claude.ai:443 via ATYP=0x03!
+  const sock = await connectThroughUpstream('socks5h://resuser:respass@203.0.113.55:1080', 'claude.ai', 443, 5000, { frontPort });
+  const payload = await new Promise((resolve, reject) => {
+    let out = '';
+    sock.on('data', (d) => { out += d.toString('utf8'); });
+    sock.once('end', () => resolve(out));
+    sock.once('error', reject);
+    sock.write('PING');
+  });
+  sock.destroy();
+  assert.equal(payload, 'SECOND_HOP_OK');
+  assert.deepEqual(frontSeen, ['203.0.113.55:1080']);
+  assert.deepEqual(socksSeen, ['claude.ai:443']);
+
+  // Second-hop auth failure MUST fail closed (never falls back to front exit)
+  rejectSocksAuth = true;
+  await assert.rejects(
+    () => connectThroughUpstream('socks5h://resuser:respass@203.0.113.55:1080', 'claude.ai', 443, 5000, { frontPort }),
+    /SOCKS5 username\/password auth failed/,
+  );
 });
