@@ -574,3 +574,4 @@ node --test scripts/claude-defender.test.mjs
 | 🔄 **[loop（回环）](https://github.com/gouzikit/loop)** | 多账号 AI 编码协同、额度轮换与跨设备调度控制台 | 直接复用 `claude-defender` 分配的独立本地端口，实现多号自动调度与手机端远程操控 |
 
 > ✨ 后续每周持续在 **[@gouzikit](https://github.com/gouzikit)** 迭代 Claude Code / Codex / Agent 实用工具与 Skills —— 点个 **Follow** 不迷路！
+> ⚡ 如果本项目对你有用，欢迎通过 **[爱发电 (afdian.com/a/gouzikit)](https://afdian.com/a/gouzikit)** 支持作者持续维护。
