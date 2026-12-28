@@ -32,6 +32,16 @@ Interactive Wizard · Local / Docker / VM / VPS One-Click Installers · Fail-Clo
   <a href="CHANGELOG.md">Changelog</a>
 </p>
 
+<p align="center"><b>Official Recommended Gateway · Gouzi API</b></p>
+
+<p align="center">
+  <a href="https://gouziapi.com">
+    <img src="assets/gouziapi-banner-en.png" width="760" alt="Gouzi API — Native Multi-Protocol AI Gateway for Claude Code, Codex & Cursor" />
+  </a>
+</p>
+
+<p align="left"><sub>Maintained by the author: <a href="https://gouziapi.com"><b>Gouzi API</b></a> (<code>gouziapi.com</code>) — a Silicon Valley direct native multi-protocol gateway built for Claude Code, Codex CLI, Cursor, and production apps. Dedicated Anthropic (<code>/v1/messages</code>), OpenAI, and Gemini channels with full Prompt Caching &amp; Thinking passthrough, dual-upstream automatic failover, and pay-as-you-go launch pricing (<b>¥6.0 per $1.00</b>, no monthly subscription).</sub></p>
+
 <p>
   <img width="880" alt="Claude Defender Live Terminal Audit Demo" src="assets/demo-terminal.svg" />
 </p>
@@ -152,6 +162,37 @@ node --test scripts/claude-defender.test.mjs
 
 Inspired by and learning from awesome community open-source projects:
 [Claude-Guardian](https://github.com/Claude-Guardian/Claude-Guardian) · [Claude-Cage](https://github.com/Lee-xeo/Claude-Cage) · [GoldCage](https://github.com/jidouqie/goldcage) · [claude-swap](https://github.com/realiti4/claude-swap) · [Claude-Shield](https://github.com/CACEB001/Claude-Shield) · [Loop](https://github.com/gouzikit/loop) · [LINUX DO Community](https://linux.do)
+
+---
+
+## ☕ Support the Author
+
+If Claude Defender saves you troubleshooting time or keeps your accounts safe, your support keeps this project maintained ❤️
+
+<table>
+<tr>
+<td align="center" width="50%">
+<a href="https://afdian.com/a/gouzikit" target="_blank">
+<img src="assets/afdian-button.png" width="260" alt="Support GouziKit on Afdian" />
+</a><br />
+<b>Afdian · <a href="https://afdian.com/a/gouzikit">afdian.com/a/gouzikit</a></b>
+</td>
+<td align="center" width="50%">
+<a href="https://gouziapi.com" target="_blank">
+<img src="assets/gouziapi-banner-en.png" width="320" alt="Gouzi API Native Multi-Protocol AI Gateway" />
+</a><br />
+<b>Try the Author's Gateway · <a href="https://gouziapi.com">gouziapi.com</a></b>
+</td>
+</tr>
+</table>
+
+---
+
+## ⭐ Star History
+
+<a href="https://www.repostars.dev/?repos=gouzikit%2Fclaude-defender&theme=ocean">
+  <img alt="Star History Chart" src="https://www.repostars.dev/api/embed?repo=gouzikit/claude-defender&theme=ocean" />
+</a>
 
 ## 📄 License
 

@@ -45,6 +45,16 @@
   <a href="CHANGELOG.md">更新日志</a>
 </p>
 
+<p align="center"><b>官方推荐网关 · Gouzi API</b></p>
+
+<p align="center">
+  <a href="https://gouziapi.com">
+    <img src="assets/gouziapi-banner-zh.png" width="760" alt="Gouzi API：原生多协议 AI 模型聚合网关，专为 Claude Code / Codex 打造" />
+  </a>
+</p>
+
+<p align="left"><sub>推荐作者自营的 <a href="https://gouziapi.com"><b>Gouzi API</b></a>（<code>gouziapi.com</code>）—— 专为 Claude Code、Codex CLI、Cursor 与生产级应用打造的硅谷直连多协议聚合网关。Anthropic（<code>/v1/messages</code>）、OpenAI 与 Gemini 严格拆分原生通道、不降级转译，完整透传提示词缓存与思考签名，双上游自动熔断热备；开业特惠 <b>¥6.0 兑 $1.00</b> 站内额度，¥6 起充无月费，支持支付宝官方直充，替换 Base URL 三步即用。</sub></p>
+
 <p>
   <img width="880" alt="Claude Defender Live Terminal Audit Demo" src="assets/demo-terminal.svg" />
 </p>
@@ -57,7 +67,8 @@
   <a href="#-不可逾越的底线">防封底线</a> ·
   <a href="#-分级授权机制">分级授权</a> ·
   <a href="#-全套脚本与-cli-命令速查">命令速查</a> ·
-  <a href="#-常见问题与排障">排障手册</a>
+  <a href="#-常见问题与排障">排障手册</a> ·
+  <a href="#-请作者喝杯咖啡">赞赏支持</a>
 </p>
 
 </div>
@@ -554,6 +565,39 @@ node --test scripts/claude-defender.test.mjs
 - **[Claude-Shield](https://github.com/CACEB001/Claude-Shield)** / **[CLAUDE-SHIELD](https://github.com/newtv-ai/CLAUDE-SHIELD)** / **[Claude-anti-ban](https://github.com/Fishason/Claude-anti-ban)** / **[Claudeasy](https://github.com/Pluviobyte/claudeasy)** — 会话防泄露哨兵、可视化体检面板、无 Clash SSH 隧道与 24h 风控观察期实践。
 - **[Loop（回环）](https://github.com/gouzikit/loop)** — 多账号独立端口绑定与防串号工程实践。
 - **[LINUX DO 社区](https://linux.do)** — 真诚开放的技术交流社区，感谢社区与佬友们的思路启发与持续反馈。
+
+---
+
+## ☕ 请作者喝杯咖啡
+
+如果这个项目帮你保住了主力号或省下了排障时间，欢迎赞助支持，你的每一份鼓励都是持续维护与实测迭代的动力 ❤️
+
+<table>
+<tr>
+<td align="center" width="50%">
+<a href="https://afdian.com/a/gouzikit" target="_blank">
+<img src="assets/afdian-button.png" width="260" alt="在爱发电支持 GouziKit" />
+</a><br />
+<b>爱发电（微信 / 支付宝）</b>
+</td>
+<td align="center" width="50%">
+<a href="https://gouziapi.com" target="_blank">
+<img src="assets/gouziapi-banner-zh.png" width="320" alt="Gouzi API 原生多协议 AI 网关" />
+</a><br />
+<b>使用作者中转站 · <a href="https://gouziapi.com">gouziapi.com</a></b>
+</td>
+</tr>
+</table>
+
+---
+
+## ⭐ Star History
+
+如果本项目对你有帮助，欢迎点一个 ⭐ Star，让更多开发者少踩防封坑。
+
+<a href="https://www.repostars.dev/?repos=gouzikit%2Fclaude-defender&theme=ocean">
+  <img alt="Star History Chart" src="https://www.repostars.dev/api/embed?repo=gouzikit/claude-defender&theme=ocean" />
+</a>
 
 ---
 
