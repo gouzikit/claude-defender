@@ -1645,6 +1645,10 @@ test('v1.6.1 domestic DNS hard-isolation: #DIRECT pure-IP DoH, stale US1/bridge 
   assert.equal(out.dns['fallback-filter'], undefined);
   assert.ok(out.rules.includes('IP-CIDR,223.5.5.5/32,DIRECT,no-resolve'));
   assert.ok(out.rules.includes('DOMAIN,dns.alidns.com,DIRECT'));
+  assert.ok(out.rules.includes('DOMAIN-SUFFIX,deepseek.com,DIRECT'));
+  const cnQuicIdx = out.rules.indexOf('AND,((NETWORK,UDP),(DST-PORT,443),(GEOSITE,cn)),DIRECT');
+  const globalQuicRejectIdx = out.rules.indexOf('AND,((NETWORK,UDP),(DST-PORT,443)),REJECT');
+  assert.ok(cnQuicIdx > 0 && cnQuicIdx < globalQuicRejectIdx);
   const cnGeoIdx = out.rules.indexOf('GEOSITE,cn,DIRECT');
   const matchIdx = out.rules.indexOf('MATCH,US1');
   assert.ok(cnGeoIdx > 0 && cnGeoIdx < matchIdx);
