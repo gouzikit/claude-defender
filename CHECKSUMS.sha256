@@ -1,6 +1,6 @@
 # Claude Defender SHA-256 Checksums
 # Generated automatically by GitHub Actions for scripts/ and install/ integrity verification.
-8114d67da02002f76905127c96d6272801014ca862e4e8fdd0f127072030273e  install/local-setup.ps1
+3b338f275514d4e4fdcf647af556d1bafc3ca1398b4e7555ab6942148045b1c9  install/local-setup.ps1
 cd519de5331671907cb67670feafd810a696895e6e8de53ac4d5b6810c1953c0  install/local-setup.sh
 65c316ffa51511b22182f3c03e6fa72f534dcbef5d08ce31c73e484c2076ed50  install/vm-bootstrap.sh
 896a262716e4d3667698f5795d2e5dc5de249ac292a38d45a8fe28fa56416463  install/vm-reset-identity.sh
