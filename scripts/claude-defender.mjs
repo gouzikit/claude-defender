@@ -658,22 +658,41 @@ function main(config) {
     },
   });
 
-  // 3. 防中国/香港 DNS 泄露（海外走 1.1.1.1 / 8.8.8.8 DoH，机场域名与国内直连走国内 DoH，关闭 AAAA）
+  // 3. 国内外 DNS 严格硬隔离：
+  //    - 国内直连 / 代理节点解析 / geosite:cn,private 强制走纯 IP 国内 DoH + #DIRECT（零循环依赖，外部代理或本地桥接未启动时国内网依然 100% 正常）
+  //    - 海外域名统一走 1.1.1.1 / 8.8.8.8 DoH（受 respect-rules: true 保护走代理，零中国/香港 DNS 泄露，关闭 AAAA）
+  //    - 显式关闭 direct-nameserver-follow-policy 并清理旧配置残留的 fallback / 指向本地死桥接或非 DIRECT 节点的脏策略
+  const CN_DOH_DIRECT = [
+    "https://223.5.5.5/dns-query#DIRECT",
+    "https://1.12.12.12/dns-query#DIRECT",
+  ];
   const prevDns = (config.dns && typeof config.dns === "object") ? config.dns : {};
-  const prevPolicy = (prevDns["nameserver-policy"] && typeof prevDns["nameserver-policy"] === "object") ? prevDns["nameserver-policy"] : {};
-  config.dns = Object.assign({}, prevDns, {
+  const rawPrevPolicy = (prevDns["nameserver-policy"] && typeof prevDns["nameserver-policy"] === "object") ? prevDns["nameserver-policy"] : {};
+  const isUnsafeDirectDns = (v) => {
+    const list = Array.isArray(v) ? v : [v];
+    return list.some((s) => typeof s === "string" && (/#(?!DIRECT\\b)/i.test(s) || /(?:127\\.0\\.0\\.1|localhost):\\d+/i.test(s)));
+  };
+  const cleanPrevPolicy = {};
+  for (const [k, v] of Object.entries(rawPrevPolicy)) {
+    if (!isUnsafeDirectDns(v)) cleanPrevPolicy[k] = v;
+  }
+  const nextDns = Object.assign({}, prevDns, {
     enable: true,
     ipv6: false,
     "enhanced-mode": "fake-ip",
     "respect-rules": true,
+    "direct-nameserver-follow-policy": false,
     "default-nameserver": ["223.5.5.5", "119.29.29.29"],
-    "proxy-server-nameserver": ["https://dns.alidns.com/dns-query", "https://doh.pub/dns-query"],
-    "direct-nameserver": ["https://dns.alidns.com/dns-query", "https://doh.pub/dns-query"],
+    "proxy-server-nameserver": CN_DOH_DIRECT,
+    "direct-nameserver": CN_DOH_DIRECT,
     nameserver: ["https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query"],
-    "nameserver-policy": Object.assign({}, prevPolicy, {
-      "geosite:cn,private": ["https://dns.alidns.com/dns-query", "https://doh.pub/dns-query"],
+    "nameserver-policy": Object.assign({}, cleanPrevPolicy, {
+      "geosite:cn,private": CN_DOH_DIRECT,
     }),
   });
+  delete nextDns.fallback;
+  delete nextDns["fallback-filter"];
+  config.dns = nextDns;
 
   if (!Array.isArray(config.proxies)) config.proxies = [];
   if (!Array.isArray(config["proxy-groups"])) config["proxy-groups"] = [];
@@ -687,10 +706,11 @@ function main(config) {
   const preferred = candidates.filter((n) => /美国|US|日本|JP|新加坡|SG|台湾|TW|香港|HK/i.test(n));
   const relayNodes = preferred.length ? preferred : (candidates.length ? candidates : ["DIRECT"]);
 
-  // 4. 链式拨号注册多条静态 ISP 节点
+  // 4. 链式拨号注册多条静态 ISP 节点（强制 IPv4-Only + 禁用 UDP 防止 QUIC/WebRTC 绕过）
   config.proxies = config.proxies.filter((p) => p && !ispNames.has(p.name));
   for (const item of ISP_POOL) {
-    const node = { name: item.name, type: item.type, server: item.server, port: item.port, udp: true, "dialer-proxy": RELAY_GROUP };
+    const node = { name: item.name, type: item.type, server: item.server, port: item.port, "ip-version": "ipv4", "dialer-proxy": RELAY_GROUP };
+    if (item.type === "socks5") node.udp = false;
     if (item.username) node.username = item.username;
     if (item.password) node.password = item.password;
     config.proxies.push(node);
@@ -752,6 +772,11 @@ function main(config) {
     "DOMAIN,localhost,DIRECT",
     "IP-CIDR,127.0.0.0/8,DIRECT,no-resolve",
     "IP-CIDR6,::1/128,DIRECT,no-resolve",
+    "IP-CIDR,223.5.5.5/32,DIRECT,no-resolve",
+    "IP-CIDR,119.29.29.29/32,DIRECT,no-resolve",
+    "IP-CIDR,1.12.12.12/32,DIRECT,no-resolve",
+    "DOMAIN,dns.alidns.com,DIRECT",
+    "DOMAIN,doh.pub,DIRECT",
     "PROCESS-NAME,GameViewer.exe,DIRECT",
     "PROCESS-NAME,GameViewerService.exe,DIRECT",
     "PROCESS-NAME,ToDesk.exe,DIRECT",
@@ -805,9 +830,14 @@ function main(config) {
   ];
   const ruleSet = new Set(extraRules);
   const restRules = config.rules.filter((r) => !ruleSet.has(r) && r !== "IP-CIDR6,::/0,REJECT,no-resolve");
+  const hasCnDirect = restRules.some((r) => /^(?:GEOSITE,cn,DIRECT|GEOIP,CN,DIRECT(?:,no-resolve)?)$/i.test(String(r).trim()));
+  const tailRules = [
+    ...(hasCnDirect ? [] : ["GEOSITE,cn,DIRECT", "GEOIP,CN,DIRECT,no-resolve"]),
+    "IP-CIDR6,::/0,REJECT,no-resolve",
+  ];
   const matchIdx = restRules.findIndex((r) => /^MATCH,/i.test(String(r)));
-  if (matchIdx >= 0) restRules.splice(matchIdx, 0, "IP-CIDR6,::/0,REJECT,no-resolve");
-  else restRules.push("IP-CIDR6,::/0,REJECT,no-resolve");
+  if (matchIdx >= 0) restRules.splice(matchIdx, 0, ...tailRules);
+  else restRules.push(...tailRules);
   config.rules = [...extraRules, ...restRules];
   return config;
 }
@@ -903,7 +933,7 @@ function readConfigOrFail(file, label, backupOnError = true) {
   return parsed;
 }
 
-export function hardenChromeProfileDir(userDataDir, { acceptLanguages = '', allProfiles = false, backup = false } = {}) {
+export function hardenChromeProfileDir(userDataDir, { acceptLanguages = '', allProfiles = false, backup = false, doh = true, restoreDoh = false } = {}) {
   const targets = allProfiles ? listBrowserProfileDirs(userDataDir) : [path.join(userDataDir, 'Default')];
   fs.mkdirSync(userDataDir, { recursive: true });
   const lsFile = path.join(userDataDir, 'Local State');
@@ -917,7 +947,11 @@ export function hardenChromeProfileDir(userDataDir, { acceptLanguages = '', allP
   if (backup) {
     for (const { prFile } of profileFiles) if (fs.existsSync(prFile)) fs.copyFileSync(prFile, `${prFile}.bak-${Date.now()}`);
   }
-  ls.dns_over_https = { mode: 'secure', templates: DOH_TEMPLATE };
+  if (restoreDoh) {
+    ls.dns_over_https = { mode: 'automatic' };
+  } else if (doh) {
+    ls.dns_over_https = { mode: 'secure', templates: DOH_TEMPLATE };
+  }
   ls.background_mode = {
     ...(ls.background_mode && typeof ls.background_mode === 'object' ? ls.background_mode : {}),
     enabled: false,
@@ -943,6 +977,160 @@ export function hardenChromeProfileDir(userDataDir, { acceptLanguages = '', allP
     updatedProfiles.push(path.basename(profDir));
   }
   return { localState: lsFile, profiles: updatedProfiles };
+}
+
+export function auditClashDnsConfig(yamlText, { filePath = '' } = {}) {
+  const findings = [];
+  const raw = String(yamlText || '');
+  if (!raw.trim()) return { checked: false, filePath, findings };
+
+  const lines = raw.split(/\r?\n/);
+  const dnsLines = [];
+  let inDns = false;
+  for (const line of lines) {
+    if (/^dns\s*:\s*(?:#.*)?$/.test(line)) { inDns = true; continue; }
+    if (inDns && /^\S/.test(line) && !/^\s*#/.test(line)) break;
+    if (inDns) dnsLines.push(line);
+  }
+  if (!dnsLines.length) return { checked: false, filePath, findings };
+
+  let respectRules = false;
+  let directFollowPolicy = false;
+  const directServers = [];
+  const proxyServerDns = [];
+  const cnPolicyServers = [];
+
+  const stripQuotes = (s) => String(s || '').trim().replace(/^['"]|['"]$/g, '').trim();
+  const parseInlineArray = (s) => {
+    const m = s.match(/^\s*\[(.*)\]\s*$/);
+    if (!m) return null;
+    return m[1].split(',').map((x) => stripQuotes(x)).filter(Boolean);
+  };
+
+  let section = '';
+  let sectionIndent = -1;
+  let inCnPolicyKey = false;
+  let policyKeyIndent = -1;
+
+  for (const rawLine of dnsLines) {
+    if (/^\s*(?:#|$)/.test(rawLine)) continue;
+    const indent = rawLine.match(/^(\s*)/)[1].length;
+    const trimmed = rawLine.trim();
+
+    if (section === 'nameserver-policy' && indent > sectionIndent) {
+      if (trimmed.startsWith('- ')) {
+        if (inCnPolicyKey) cnPolicyServers.push(stripQuotes(trimmed.slice(2)));
+        continue;
+      }
+      const pm = trimmed.match(/^(.+?):(?:\s+(.*)|\s*)$/);
+      if (pm && (policyKeyIndent < 0 || indent <= policyKeyIndent)) {
+        policyKeyIndent = indent;
+        const key = stripQuotes(pm[1]);
+        const val = (pm[2] || '').trim();
+        inCnPolicyKey = /(?:geosite:.*cn|private|\.cn\b)/i.test(key);
+        if (inCnPolicyKey && val) {
+          const arr = parseInlineArray(val);
+          if (arr) cnPolicyServers.push(...arr);
+          else cnPolicyServers.push(stripQuotes(val));
+        }
+        continue;
+      }
+      continue;
+    }
+
+    if (indent <= sectionIndent) {
+      section = '';
+      sectionIndent = -1;
+      inCnPolicyKey = false;
+      policyKeyIndent = -1;
+    }
+
+    if (section && trimmed.startsWith('- ')) {
+      const item = stripQuotes(trimmed.slice(2));
+      if (section === 'direct-nameserver') directServers.push(item);
+      else if (section === 'proxy-server-nameserver') proxyServerDns.push(item);
+      continue;
+    }
+
+    const kv = trimmed.match(/^([a-zA-Z0-9_-]+)\s*:\s*(.*)$/);
+    if (!kv) continue;
+    const key = kv[1];
+    const val = kv[2].replace(/\s+#[^'"]*$/, '').trim();
+    if (key === 'respect-rules') respectRules = /^true$/i.test(val);
+    else if (key === 'direct-nameserver-follow-policy') directFollowPolicy = /^true$/i.test(val);
+    else if (key === 'direct-nameserver' || key === 'proxy-server-nameserver' || key === 'nameserver-policy') {
+      section = key;
+      sectionIndent = indent;
+      if (key !== 'nameserver-policy' && val) {
+        const arr = parseInlineArray(val);
+        const list = arr || [stripQuotes(val)];
+        if (key === 'direct-nameserver') directServers.push(...list);
+        else proxyServerDns.push(...list);
+      }
+    }
+  }
+
+  const isLoopbackProxy = (u) => /(?:^|\/\/)(?:127\.0\.0\.1|localhost):\d+/i.test(u);
+  const hasNonDirectProxyTag = (u) => /#(?!DIRECT\b)[A-Za-z0-9_\u4e00-\u9fa5.-]+/i.test(u);
+  const isDomainDohWithoutDirect = (u) => /^https?:\/\/[a-zA-Z][a-zA-Z0-9.-]+/i.test(u) && !/#DIRECT\b/i.test(u);
+
+  const checkDomesticList = (label, list) => {
+    for (const entry of list) {
+      if (isLoopbackProxy(entry) || hasNonDirectProxyTag(entry)) {
+        findings.push({
+          level: 'BLOCK',
+          area: 'clash-dns',
+          message: `Clash ${label} 指向本地代理或非 DIRECT 节点（${entry}），代理/桥接未启动时会导致国内全网无法访问；请改为带 #DIRECT 的纯 IP 国内 DoH`,
+        });
+      } else if (respectRules && isDomainDohWithoutDirect(entry)) {
+        findings.push({
+          level: 'WARN',
+          area: 'clash-dns',
+          message: `Clash ${label}（${entry}）在 respect-rules: true 下未显式加 #DIRECT，存在被代理规则劫持导致国内断网风险；建议改为带 #DIRECT 的纯 IP 国内 DoH`,
+        });
+      }
+    }
+  };
+
+  checkDomesticList('direct-nameserver', directServers);
+  checkDomesticList('proxy-server-nameserver', proxyServerDns);
+  checkDomesticList('nameserver-policy[cn]', cnPolicyServers);
+
+  if (respectRules && directFollowPolicy) {
+    findings.push({
+      level: 'WARN',
+      area: 'clash-dns',
+      message: 'Clash 开启了 direct-nameserver-follow-policy: true，国内直连域名 DNS 可能被 nameserver-policy 劫持到海外/离线代理，建议设为 false',
+    });
+  }
+
+  return {
+    checked: true,
+    filePath,
+    respectRules,
+    directFollowPolicy,
+    directServers,
+    cnPolicyServers,
+    findings,
+  };
+}
+
+function findDefaultClashConfigPath() {
+  const home = os.homedir();
+  const candidates = process.platform === 'win32'
+    ? [
+        path.join(process.env.APPDATA || path.join(home, 'AppData', 'Roaming'), 'io.github.clash-verge-rev.clash-verge-rev', 'clash-verge.yaml'),
+        path.join(process.env.APPDATA || path.join(home, 'AppData', 'Roaming'), 'io.github.clash-verge-rev.clash-verge-rev', 'config.yaml'),
+      ]
+    : process.platform === 'darwin'
+    ? [
+        path.join(home, 'Library', 'Application Support', 'io.github.clash-verge-rev.clash-verge-rev', 'clash-verge.yaml'),
+      ]
+    : [
+        path.join(home, '.local', 'share', 'io.github.clash-verge-rev.clash-verge-rev', 'clash-verge.yaml'),
+        path.join(home, '.config', 'clash-verge-rev', 'clash-verge.yaml'),
+      ];
+  return candidates.find((p) => fs.existsSync(p)) || '';
 }
 
 function getBrowserRoots() {
@@ -1114,27 +1302,47 @@ async function cmdAudit(flags) {
     findings.push({ level: 'WARN', area: 'desktop-app', message: '检测到本机存在 Claude Desktop 目录且已配置多账号；桌面端单实例共享出口 IP，多账号建议仅使用隔离 Chrome + 隔离 CLI' });
   }
 
-  // Browser DoH & WebRTC audit
+  // Browser DoH & WebRTC audit (daily main browsers should NOT be forced onto overseas DoH,
+  // because locking daily browsers to Cloudflare DoH breaks domestic sites when proxy/bridge is offline;
+  // isolated slot browsers still enforce strict overseas DoH via `browser --slot`).
   const browserReport = [];
   for (const b of getBrowserRoots()) {
     const lsFile = path.join(b.root, 'Local State');
     if (!fs.existsSync(lsFile)) continue;
     const doh = readJsonSafe(lsFile, {})?.dns_over_https;
     const dohOk = doh?.mode === 'secure' && Boolean(doh?.templates);
+    const dohOverseasLocked = dohOk && /(?:cloudflare-dns\.com|dns\.google|1\.1\.1\.1|8\.8\.8\.8)/i.test(String(doh?.templates || ''));
     const profDirs = listBrowserProfileDirs(b.root);
     const unhardenedWebrtc = [];
     for (const pd of profDirs) {
       const pr = readJsonSafe(path.join(pd, 'Preferences'), {});
       if (pr?.webrtc?.ip_handling_policy !== 'disable_non_proxied_udp') unhardenedWebrtc.push(path.basename(pd));
     }
-    if (!dohOk) {
-      findings.push({ level: 'WARN', area: 'browser-doh', message: `${b.name} 未开启安全 DoH，可能触发本机运营商 DNS 泄露` });
-      nextActions.push('关闭浏览器后运行 `node claude-defender.mjs harden --browser` 加固 DoH 与 WebRTC');
-    }
     if (unhardenedWebrtc.length) {
       findings.push({ level: 'WARN', area: 'browser-webrtc', message: `${b.name} 以下 Profile 未禁用非代理 WebRTC UDP：${unhardenedWebrtc.join(', ')}` });
+      nextActions.push('关闭浏览器后运行 `node claude-defender.mjs harden --browser` 加固 WebRTC（不强改日常主浏览器 DoH，避免影响国内直连）');
     }
-    browserReport.push({ name: b.name, dohSecure: dohOk, dohTemplate: doh?.templates || '', profilesChecked: profDirs.length, unhardenedWebrtc });
+    browserReport.push({
+      name: b.name,
+      dohSecure: dohOk,
+      dohMode: dohOverseasLocked ? 'secure-overseas' : (doh?.mode || 'automatic'),
+      dohTemplate: doh?.templates || '',
+      profilesChecked: profDirs.length,
+      unhardenedWebrtc,
+    });
+  }
+
+  // Clash domestic DNS deadlock audit (detects direct-nameserver / geosite:cn bound to proxy or dead local bridge)
+  const clashCfgPath = flags['clash-config'] ? path.resolve(String(flags['clash-config'])) : findDefaultClashConfigPath();
+  let clashDnsReport = { checked: false, filePath: clashCfgPath, findings: [] };
+  if (clashCfgPath && fs.existsSync(clashCfgPath)) {
+    try {
+      clashDnsReport = auditClashDnsConfig(fs.readFileSync(clashCfgPath, 'utf8'), { filePath: clashCfgPath });
+      for (const f of clashDnsReport.findings) findings.push(f);
+      if (clashDnsReport.findings.length) {
+        nextActions.push('重新生成最新版 Clash Script.js（内置国内纯 IP DoH #DIRECT 硬锁直连），或在 Clash 配置中将 direct-nameserver / geosite:cn 改为 https://223.5.5.5/dns-query#DIRECT');
+      }
+    } catch { /* non-fatal */ }
   }
 
   // Proxy port / manifest probes
@@ -1194,6 +1402,14 @@ async function cmdAudit(flags) {
     system: { platform: process.platform, timezone: tz, locale, publicIpv6: pubV6, claudeDesktopDetected: desktopInstalled },
     accounts: accountReport,
     browsers: browserReport,
+    clashDns: clashDnsReport.checked ? {
+      filePath: clashDnsReport.filePath,
+      respectRules: clashDnsReport.respectRules,
+      directFollowPolicy: clashDnsReport.directFollowPolicy,
+      directServers: clashDnsReport.directServers,
+      cnPolicyServers: clashDnsReport.cnPolicyServers,
+      issues: clashDnsReport.findings.length,
+    } : null,
     proxies: probeReport,
     findings,
     nextActions: uniqueActions,
@@ -1227,10 +1443,17 @@ async function cmdAudit(flags) {
     console.log(`  [${a.slot}] 登录态=${a.loggedIn ? '有' : '无'}  userID=${a.userIdHash}  关遥测=${a.telemetryDisabled ? '✅' : '⚠ 未关闭'}  自定义接口=${a.customBaseUrl ? '⚠ 是' : '否'}`);
   }
 
-  console.log('\n[3] 浏览器安全 DNS (DoH) & WebRTC');
+  console.log('\n[3] 浏览器 DNS (DoH) & WebRTC（日常主浏览器建议由 Clash 分流，隔离槽位单独锁海外 DoH）');
   if (!browserReport.length) console.log('  （未发现主流浏览器配置目录）');
   for (const b of browserReport) {
-    console.log(`  ${b.name}: DoH=${b.dohSecure ? '✅ secure' : '⚠ 未开启'}  WebRTC=${b.unhardenedWebrtc.length ? '⚠ ' + b.unhardenedWebrtc.join(',') + ' 未加固' : `✅ 全部 ${b.profilesChecked} 个配置已加固`}`);
+    const dohLabel = b.dohMode === 'secure-overseas'
+      ? 'ℹ secure-overseas（若关代理国内打不开，可跑 harden --browser --restore-main-doh）'
+      : (b.dohSecure ? '✅ secure' : '✅ automatic（交由 Clash 国内外分流）');
+    console.log(`  ${b.name}: DoH=${dohLabel}  WebRTC=${b.unhardenedWebrtc.length ? '⚠ ' + b.unhardenedWebrtc.join(',') + ' 未加固' : `✅ 全部 ${b.profilesChecked} 个配置已加固`}`);
+  }
+  if (clashDnsReport.checked) {
+    console.log('\n[3.5] Clash 国内外 DNS 硬隔离检查');
+    console.log(`  配置: ${clashDnsReport.filePath}  |  状态: ${clashDnsReport.findings.length ? `⚠ 发现 ${clashDnsReport.findings.length} 项国内 DNS 风险` : '✅ 国内 #DIRECT / 海外代理分流正常'}`);
   }
 
   if (probeReport.length) {
@@ -1398,7 +1621,12 @@ function cmdHarden(flags) {
     console.log(`  [${s.slot}] ${r.status} → ${r.file}`);
   }
   if (flags.browser) {
-    console.log(`\n=== 浏览器安全 DoH & WebRTC 全配置加固${dryRun ? '（预演）' : ''} ===`);
+    const forceMainDoh = Boolean(flags['force-main-doh']);
+    const restoreMainDoh = Boolean(flags['restore-main-doh']);
+    const dohDesc = restoreMainDoh
+      ? '恢复自动 DNS + WebRTC 加固'
+      : (forceMainDoh ? '强制海外 DoH + WebRTC 加固' : 'WebRTC 加固（保留系统 DNS 由 Clash 国内外分流，防国内断网）');
+    console.log(`\n=== 日常主浏览器 ${dohDesc}${dryRun ? '（预演）' : ''} ===`);
     for (const b of getBrowserRoots()) {
       const lsFile = path.join(b.root, 'Local State');
       if (!fs.existsSync(lsFile)) continue;
@@ -1411,8 +1639,13 @@ function cmdHarden(flags) {
         console.log(`  [${b.name}] would-update → ${b.root} (${profiles.join(', ')})`);
         continue;
       }
-      const res = hardenChromeProfileDir(b.root, { allProfiles: true, backup: true });
-      console.log(`  ✅ 已加固 ${b.name}（安全 DoH + WebRTC + 禁预取 | 配置：${res.profiles.join(', ')}）`);
+      const res = hardenChromeProfileDir(b.root, {
+        allProfiles: true,
+        backup: true,
+        doh: forceMainDoh,
+        restoreDoh: restoreMainDoh,
+      });
+      console.log(`  ✅ 已加固 ${b.name}（${dohDesc} | 配置：${res.profiles.join(', ')}）`);
     }
   }
 }
@@ -2129,7 +2362,7 @@ export function renderAuditHtml(report) {
   const browserRows = (report.browsers || []).length
     ? report.browsers.map((b) => `<tr>
         <td><b>${escHtml(b.name)}</b></td>
-        <td>${b.dohSecure ? '<span class="pill ok">Secure DoH</span>' : '<span class="pill warn">未开启</span>'}</td>
+        <td>${b.dohMode === 'secure-overseas' ? '<span class="pill ok">Secure DoH（海外）</span>' : (b.dohSecure ? '<span class="pill ok">Secure DoH</span>' : '<span class="pill ok">Automatic（Clash 分流）</span>')}</td>
         <td>${(b.unhardenedWebrtc || []).length === 0 ? `<span class="pill ok">全部 ${escHtml(b.profilesChecked)} 个配置已加固</span>` : `<span class="pill warn">未加固: ${escHtml(b.unhardenedWebrtc.join(', '))}</span>`}</td>
       </tr>`).join('')
     : '<tr><td colspan="3" class="muted">未发现主流浏览器配置</td></tr>';
@@ -2335,7 +2568,7 @@ function showHelp() {
   node claude-defender.mjs clash            --in proxies.txt --out Script.js [--start-port 7898] [--save-manifest]
   node claude-defender.mjs slots            list | set --slot 2 --proxy http://127.0.0.1:7901 [--tz America/New_York] | remove --slot 2
   node claude-defender.mjs shell-init       [--shell pwsh|bash|zsh] [--slots default,2,3] [--apply]
-  node claude-defender.mjs harden           [--accounts default,2,3] [--browser] [--dry-run]
+  node claude-defender.mjs harden           [--accounts default,2,3] [--browser] [--restore-main-doh | --force-main-doh] [--dry-run]
   node claude-defender.mjs install-hook     [--accounts default,2] [--dry-run | --apply]
   node claude-defender.mjs session-guard    --slot 2 [--strict]
   node claude-defender.mjs tunnel           --host user@vps [--port 7898] [--ssh-port 22] [--key path] [--slot default] [--save-manifest]

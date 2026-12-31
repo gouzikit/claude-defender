@@ -34,6 +34,7 @@ import {
   checkIsolatedBrowserExitGuard,
   isProfileLockActive,
   buildIsolatedBrowserLaunchSpec,
+  auditClashDnsConfig,
   DOH_TEMPLATE,
   CLAUDE_PRIVACY_ENV,
 } from './claude-defender.mjs';
@@ -1594,4 +1595,112 @@ test('v1.6.0 dedicated AI-front double-hop rejects daily/slot ports and tunnels 
     () => connectThroughUpstream('socks5h://resuser:respass@203.0.113.55:1080', 'claude.ai', 443, 5000, { frontPort }),
     /SOCKS5 username\/password auth failed/,
   );
+});
+
+test('v1.6.1 domestic DNS hard-isolation: #DIRECT pure-IP DoH, stale US1/bridge scrubbing, CN fallback, and layered browser DoH', () => {
+  // 1. generateClashScript scrubs dead local bridge / non-DIRECT policies and enforces #DIRECT pure-IP domestic DoH
+  const { script } = generateClashScript('socks5://u1:p1@198.51.100.10:20001');
+  const sandbox = {};
+  vm.runInNewContext(`${script}\nthis.main = main;`, sandbox);
+  const out = sandbox.main({
+    proxies: [{ name: '美国-中继01', type: 'ss', server: 'example.com', port: 443 }],
+    'proxy-groups': [],
+    rules: ['MATCH,US1'],
+    dns: {
+      'direct-nameserver': ['http://127.0.0.1:17892'],
+      'direct-nameserver-follow-policy': true,
+      fallback: ['https://1.1.1.1/dns-query#US1'],
+      'fallback-filter': { geoip: true },
+      'nameserver-policy': {
+        'geosite:cn': ['127.0.0.1:17892'],
+        '*.dead.local': ['https://dns.google/dns-query#US1'],
+        '*.xmrthnode.com': ['https://118.128.63.250/0x3f'],
+      },
+    },
+  });
+
+  assert.equal(out.dns['direct-nameserver-follow-policy'], false);
+  assert.deepEqual([...out.dns['direct-nameserver']], [
+    'https://223.5.5.5/dns-query#DIRECT',
+    'https://1.12.12.12/dns-query#DIRECT',
+  ]);
+  assert.deepEqual([...out.dns['proxy-server-nameserver']], [
+    'https://223.5.5.5/dns-query#DIRECT',
+    'https://1.12.12.12/dns-query#DIRECT',
+  ]);
+  assert.deepEqual([...out.dns['nameserver-policy']['geosite:cn,private']], [
+    'https://223.5.5.5/dns-query#DIRECT',
+    'https://1.12.12.12/dns-query#DIRECT',
+  ]);
+  assert.equal(out.dns['nameserver-policy']['geosite:cn'], undefined);
+  assert.equal(out.dns['nameserver-policy']['*.dead.local'], undefined);
+  assert.deepEqual([...out.dns['nameserver-policy']['*.xmrthnode.com']], ['https://118.128.63.250/0x3f']);
+  assert.equal(out.dns.fallback, undefined);
+  assert.equal(out.dns['fallback-filter'], undefined);
+  assert.ok(out.rules.includes('IP-CIDR,223.5.5.5/32,DIRECT,no-resolve'));
+  assert.ok(out.rules.includes('DOMAIN,dns.alidns.com,DIRECT'));
+  const cnGeoIdx = out.rules.indexOf('GEOSITE,cn,DIRECT');
+  const matchIdx = out.rules.indexOf('MATCH,US1');
+  assert.ok(cnGeoIdx > 0 && cnGeoIdx < matchIdx);
+  const ispNode = out.proxies.find((p) => p.name === 'Static-ISP');
+  assert.equal(ispNode['ip-version'], 'ipv4');
+  assert.equal(ispNode.udp, false);
+
+  // 2. auditClashDnsConfig flags dead local bridge / non-DIRECT domestic DNS as BLOCK, and passes clean #DIRECT config
+  const badBridgeYaml = [
+    'dns:',
+    '  enable: true',
+    '  respect-rules: true',
+    '  direct-nameserver-follow-policy: true',
+    '  direct-nameserver:',
+    '    - 127.0.0.1:17892',
+    '  nameserver-policy:',
+    '    geosite:cn,private:',
+    '      - https://dns.alidns.com/dns-query#US1',
+    'rules:',
+    '  - MATCH,DIRECT',
+  ].join('\n');
+  const badAudit = auditClashDnsConfig(badBridgeYaml);
+  assert.equal(badAudit.checked, true);
+  assert.ok(badAudit.findings.some((f) => f.level === 'BLOCK' && f.message.includes('127.0.0.1:17892')));
+  assert.ok(badAudit.findings.some((f) => f.level === 'BLOCK' && f.message.includes('#US1')));
+  assert.ok(badAudit.findings.some((f) => f.level === 'WARN' && f.message.includes('direct-nameserver-follow-policy')));
+
+  const goodYaml = [
+    'dns:',
+    '  enable: true',
+    '  respect-rules: true',
+    '  direct-nameserver-follow-policy: false',
+    '  direct-nameserver:',
+    '    - https://223.5.5.5/dns-query#DIRECT',
+    '    - https://1.12.12.12/dns-query#DIRECT',
+    '  proxy-server-nameserver:',
+    '    - https://223.5.5.5/dns-query#DIRECT',
+    '  nameserver-policy:',
+    '    geosite:cn,private:',
+    '      - https://223.5.5.5/dns-query#DIRECT',
+  ].join('\n');
+  const goodAudit = auditClashDnsConfig(goodYaml);
+  assert.equal(goodAudit.checked, true);
+  assert.equal(goodAudit.findings.length, 0);
+
+  // 3. Layered browser hardening: daily browser (doh: false) keeps DNS intact; restoreDoh resets locked Cloudflare DoH
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'cd-doh-layer-'));
+  try {
+    fs.mkdirSync(path.join(tmp, 'Default'), { recursive: true });
+    fs.writeFileSync(path.join(tmp, 'Local State'), JSON.stringify({ dns_over_https: { mode: 'automatic' } }), 'utf8');
+    hardenChromeProfileDir(tmp, { allProfiles: true, doh: false });
+    const ls1 = JSON.parse(fs.readFileSync(path.join(tmp, 'Local State'), 'utf8'));
+    assert.deepEqual(ls1.dns_over_https, { mode: 'automatic' });
+    const pr1 = JSON.parse(fs.readFileSync(path.join(tmp, 'Default', 'Preferences'), 'utf8'));
+    assert.equal(pr1.webrtc.ip_handling_policy, 'disable_non_proxied_udp');
+
+    // Simulate previously locked overseas Cloudflare DoH and restore
+    fs.writeFileSync(path.join(tmp, 'Local State'), JSON.stringify({ dns_over_https: { mode: 'secure', templates: DOH_TEMPLATE } }), 'utf8');
+    hardenChromeProfileDir(tmp, { allProfiles: true, doh: false, restoreDoh: true });
+    const ls2 = JSON.parse(fs.readFileSync(path.join(tmp, 'Local State'), 'utf8'));
+    assert.deepEqual(ls2.dns_over_https, { mode: 'automatic' });
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });

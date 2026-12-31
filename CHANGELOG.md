@@ -2,6 +2,19 @@
 
 All notable changes to **Claude Defender** are documented in this file.
 
+## [1.6.1] - 2026-12-31
+
+### Domestic/Overseas DNS Hard-Isolation & Layered Browser DoH (Fixes Domestic Network Outage)
+- **Bulletproof `#DIRECT` Domestic DNS (`scripts/claude-defender.mjs`)**:
+  - `generateClashScript()` now pins `direct-nameserver`, `proxy-server-nameserver`, and `nameserver-policy["geosite:cn,private"]` to pure-IP domestic DoH with explicit `#DIRECT` (`https://223.5.5.5/dns-query#DIRECT`, `https://1.12.12.12/dns-query#DIRECT`), sets `direct-nameserver-follow-policy: false`, strips stale `fallback` / `fallback-filter` and unsafe inherited policies pointing to dead local bridges (e.g. `127.0.0.1:17892`) or non-`DIRECT` proxies (`#US1`), adds top-level domestic DNS `DIRECT` rules + `GEOSITE,cn,DIRECT` / `GEOIP,CN,DIRECT,no-resolve` fallback, and enforces `ip-version: "ipv4"` + `udp: false` on SOCKS5 residential nodes.
+  - Overseas domains remain strictly on `1.1.1.1 / 8.8.8.8` DoH with `respect-rules: true` and `ipv6: false` (zero China/HK DNS leak).
+- **Layered Browser DoH (`harden --browser`)**:
+  - Daily main browsers (Chrome/Edge) now harden WebRTC (`disable_non_proxied_udp`) and disable prefetch/background mode **without** forcing overseas Cloudflare DoH on domestic browsing (preventing domestic site outages when proxies/bridges are stopped and avoiding slow overseas CDN resolution).
+  - Added `--restore-main-doh` to reset previously locked overseas DoH on daily browsers back to `automatic` (and `--force-main-doh` for explicit opt-in). Isolated slot browsers (`browser --slot`) continue enforcing strict overseas DoH.
+- **Clash Domestic DNS Deadlock Audit (`auditClashDnsConfig` + `audit`)**:
+  - Automatically scans active Clash Verge Rev YAML configs during `audit` and emits `BLOCK` if `direct-nameserver` / `proxy-server-nameserver` / `geosite:cn` points to a local loopback bridge (`127.0.0.1:<port>`) or non-`DIRECT` proxy tag, and `WARN` if `direct-nameserver-follow-policy: true` or unpinned domain DoH is detected under `respect-rules: true`.
+  - Removed misleading `WARN` on daily browsers using automatic system DNS.
+
 ## [1.6.0] - 2026-12-27
 
 ### Dedicated AI-Front Double-Hop & Flagship Release Consolidation (`v1.5.2` → `v1.6.0`)

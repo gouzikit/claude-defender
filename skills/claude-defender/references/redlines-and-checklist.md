@@ -103,3 +103,12 @@
   - **纯本机最简架构**：只在 Clash `Script.js` 末尾非侵入追加 **1 个独立 AI 专用前置端口**（如 `17897`，`udp: false`，排除港/中节点，不动日常规则，修改前走「SHA-256 校验 → `COPYFILE_EXCL` 备份 → 空 VM 沙箱前后字段比对 → 原子替换」），住宅代理账密绝不写入 Clash，改由本地 `socks5-http-bridge.mjs --front-port 17897 --upstream-file <0600-file>` 做两跳嵌套拨号（严禁使用 `7890–7904` 或 `17904`）。
   - **协议诚实告知**：普通 `http://`/`socks5://` 代理在第一跳中转时握手本身不加密；追求端到端防中转嗅探请选用 `https://` 住宅代理、海外 VPS 或原生真家宽 SSH 专线。
 
+### 12. 启用代理/规则后国内网站全部打不开（但 `GEOSITE,cn,DIRECT` 分流规则是对的）
+- **根因（国内 DNS 死锁）**：
+  1. `dns.direct-nameserver`、`proxy-server-nameserver` 或 `nameserver-policy["geosite:cn,private"]` 被指到了未运行的本地代理/桥接端口（例如 `127.0.0.1:17892`）或非 `DIRECT` 代理（如 `#US1`），或者在 `respect-rules: true` 下国内 DoH 没加 `#DIRECT` 被规则误送进代理；
+  2. 旧配置残留了 `direct-nameserver-follow-policy: true` 或指向海外代理的 `fallback`；
+  3. 此前对**日常主浏览器（Chrome/Edge）**全局强制锁死了海外 DoH（`chrome.cloudflare-dns.com`），导致访问国内网站也要先走海外住宅代理查 DNS——代理/桥接一停全网断连，通着也会绕美解析慢 CDN。
+- **最优解法（防封零降级 + 国内零影响）**：
+  - **国内外 DNS 硬隔离**：国内直连与 `geosite:cn,private` 统一使用纯 IP 国内 DoH 并显式加 `#DIRECT`（`https://223.5.5.5/dns-query#DIRECT`、`https://1.12.12.12/dns-query#DIRECT`），设置 `direct-nameserver-follow-policy: false` 并清理旧 `fallback`；海外域名继续走 `1.1.1.1 / 8.8.8.8` DoH + `respect-rules: true`（零中国/香港 DNS 泄露）。
+  - **浏览器 DoH 分层**：日常主浏览器保持系统自动 DNS（交由 Clash 做国内外分流），仅加固 WebRTC；如之前锁过主浏览器海外 DoH，关闭浏览器后运行 `node scripts/claude-defender.mjs harden --browser --restore-main-doh` 一键恢复。只有 Claude 专属隔离浏览器（`browser --slot`）才单独锁定海外 DoH。
+

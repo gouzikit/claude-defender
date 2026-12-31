@@ -107,7 +107,7 @@ node scripts/claude-defender.mjs clash \
 生成的 `Script.js` 自动内置 7 项防护：
 1. `keep-alive-idle/interval: 15` + `tcp-concurrent: true` + `global-client-fingerprint: chrome` + `ipv6: false`（治 `ECONNRESET` 与 TLS 指纹割裂）。
 2. `sniffer` 域名嗅探（防纯 IP 连接逃逸规则）。
-3. `dns.respect-rules: true` + 海外 `1.1.1.1 / 8.8.8.8` DoH + 国内 `geosite:cn,private` 走国内 DoH（彻底根治中国运营商 / 香港节点 DNS 泄露）。
+3. `dns.respect-rules: true` + `direct-nameserver-follow-policy: false` + 海外 `1.1.1.1 / 8.8.8.8` DoH + 国内 `direct-nameserver` / `geosite:cn,private` 锁死纯 IP 国内 DoH `#DIRECT`（`https://223.5.5.5/dns-query#DIRECT`、`https://1.12.12.12/dns-query#DIRECT`），并自动清理残留指向本地死桥接/非 `DIRECT` 代理的旧策略（彻底根治中国/香港 DNS 泄露，且外部代理或本地桥接未启动时国内网依然 100% 正常）。
 4. 机场前置中转组 + `AI前置-自动故障转移`（`fallback` 组，单节点抖动自动切换，外层静态 ISP IP 始终不变）。
 5. 跳过保留端口（`7897/7899/7900`），为每条 ISP 绑定 `127.0.0.1:7898 / 7901 / 7902 / ...` 独立监听端口。
 6. 封堵 `UDP 443 (QUIC)`（防浏览器 QUIC 绕过 TCP 代理或触发握手异常）。
@@ -124,8 +124,9 @@ node scripts/claude-defender.mjs harden --browser --dry-run
 # 加固所有 ~/.claude* 目录（写 DISABLE_TELEMETRY / DISABLE_ERROR_REPORTING / DISABLE_BUG_COMMAND，自动备份）（Tier 1）
 node scripts/claude-defender.mjs harden
 
-# 确认用户已彻底关闭主 Chrome/Edge 后，加固主浏览器全部 Profile 的安全 DoH + WebRTC（Tier 2）
+# 确认用户已彻底关闭主 Chrome/Edge 后，加固主浏览器全部 Profile 的 WebRTC（默认保留系统 DNS 交由 Clash 做国内外分流，防国内断网；若此前锁死过海外 DoH 可加 --restore-main-doh 一键恢复）（Tier 2）
 node scripts/claude-defender.mjs harden --browser
+node scripts/claude-defender.mjs harden --browser --restore-main-doh
 ```
 
 #### 3.3 全链路隔离启动（浏览器登录 + CLI 运行）
