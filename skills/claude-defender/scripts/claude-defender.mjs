@@ -703,8 +703,18 @@ function main(config) {
   const candidates = config.proxies
     .map((p) => p && p.name)
     .filter((n) => n && !ispNames.has(n) && !/剩余|流量|到期|官网|重置|套餐|过期|直连|DIRECT/i.test(n));
-  const preferred = candidates.filter((n) => /美国|US|日本|JP|新加坡|SG|台湾|TW|香港|HK/i.test(n));
-  const relayNodes = preferred.length ? preferred : (candidates.length ? candidates : ["DIRECT"]);
+  // 前置中转严格按「美 -> 日 -> 新/台/其他海外」排序并默认排除香港/澳门/中国节点：
+  // 机场订阅通常把香港节点排在最前面，若直接按原顺序建 fallback 组会默认落到香港节点（部分机场香港节点屏蔽 AI 域名或跨洋绕路）
+  const isHkCn = (n) => /香港|HK|Hong\s*Kong|澳门|MO|Macau|中国|China/i.test(n);
+  const usNodes = candidates.filter((n) => !isHkCn(n) && /美国|美西|美东|洛杉矶|圣何塞|硅谷|西雅图|达拉斯|纽约|\bUS\b|United\s*States/i.test(n));
+  const jpNodes = candidates.filter((n) => !isHkCn(n) && /日本|东京|大阪|\bJP\b|Japan/i.test(n));
+  const sgTwNodes = candidates.filter((n) => !isHkCn(n) && /新加坡|狮城|台湾|台北|\bSG\b|\bTW\b|Singapore|Taiwan/i.test(n));
+  const otherOverseas = candidates.filter((n) => !isHkCn(n) && !usNodes.includes(n) && !jpNodes.includes(n) && !sgTwNodes.includes(n));
+  const hkFallback = candidates.filter((n) => isHkCn(n));
+  const nonHkRelay = [...usNodes, ...jpNodes, ...sgTwNodes, ...otherOverseas];
+  const relayNodes = nonHkRelay.length ? nonHkRelay : (hkFallback.length ? hkFallback : ["DIRECT"]);
+  const fastNodes = [...nonHkRelay, ...hkFallback];
+  const effectiveFastNodes = fastNodes.length ? fastNodes : ["DIRECT"];
 
   // 4. 链式拨号注册多条静态 ISP 节点（强制 IPv4-Only + 禁用 UDP 防止 QUIC/WebRTC 绕过）
   config.proxies = config.proxies.filter((p) => p && !ispNames.has(p.name));
@@ -751,8 +761,8 @@ function main(config) {
     ...wlGroups,
     { name: ISP_GROUP, type: "select", proxies: ISP_POOL.map((p) => p.name) },
     { name: GITHUB_GROUP, type: "select", proxies: [githubPrimary, ...ISP_POOL.map((p) => p.name).filter((n) => n !== githubPrimary)] },
-    { name: FAST_GROUP, type: "select", proxies: [FAST_AUTO, RELAY_FALLBACK, ...relayNodes] },
-    { name: FAST_AUTO, type: "url-test", proxies: relayNodes, url: "https://cp.cloudflare.com/generate_204", interval: 300, timeout: 3000, tolerance: 50, lazy: false },
+    { name: FAST_GROUP, type: "select", proxies: [FAST_AUTO, RELAY_FALLBACK, ...effectiveFastNodes] },
+    { name: FAST_AUTO, type: "url-test", proxies: effectiveFastNodes, url: "https://cp.cloudflare.com/generate_204", interval: 300, timeout: 3000, tolerance: 50, lazy: false },
     { name: RELAY_GROUP, type: "select", proxies: [RELAY_FALLBACK, ...relayNodes] },
     { name: RELAY_FALLBACK, type: "fallback", proxies: relayNodes, url: "https://cp.cloudflare.com/generate_204", interval: 180, timeout: 3000 }
   );

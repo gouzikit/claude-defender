@@ -1603,7 +1603,13 @@ test('v1.6.1 domestic DNS hard-isolation: #DIRECT pure-IP DoH, stale US1/bridge 
   const sandbox = {};
   vm.runInNewContext(`${script}\nthis.main = main;`, sandbox);
   const out = sandbox.main({
-    proxies: [{ name: '美国-中继01', type: 'ss', server: 'example.com', port: 443 }],
+    proxies: [
+      { name: '香港800', type: 'ss', server: 'hk1.example.com', port: 443 },
+      { name: '香港300', type: 'ss', server: 'hk2.example.com', port: 443 },
+      { name: '日本621', type: 'ss', server: 'jp1.example.com', port: 443 },
+      { name: '美国633', type: 'ss', server: 'us1.example.com', port: 443 },
+      { name: '美国-中继01', type: 'ss', server: 'example.com', port: 443 },
+    ],
     'proxy-groups': [],
     rules: ['MATCH,US1'],
     dns: {
@@ -1645,6 +1651,12 @@ test('v1.6.1 domestic DNS hard-isolation: #DIRECT pure-IP DoH, stale US1/bridge 
   const ispNode = out.proxies.find((p) => p.name === 'Static-ISP');
   assert.equal(ispNode['ip-version'], 'ipv4');
   assert.equal(ispNode.udp, false);
+  // AI前置-自动故障转移 must prioritize US -> JP and exclude HK nodes when non-HK overseas nodes exist
+  const relayFb = out['proxy-groups'].find((g) => g.name === 'AI前置-自动故障转移');
+  assert.deepEqual([...relayFb.proxies], ['美国633', '美国-中继01', '日本621']);
+  // 高速冲浪 still retains HK nodes for fast non-AI browsing/downloads
+  const fastAuto = out['proxy-groups'].find((g) => g.name === '高速冲浪-自动测速');
+  assert.ok(fastAuto.proxies.includes('香港800'));
 
   // 2. auditClashDnsConfig flags dead local bridge / non-DIRECT domestic DNS as BLOCK, and passes clean #DIRECT config
   const badBridgeYaml = [

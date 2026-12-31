@@ -5,8 +5,9 @@ All notable changes to **Claude Defender** are documented in this file.
 ## [1.6.1] - 2026-12-31
 
 ### Domestic/Overseas DNS Hard-Isolation & Layered Browser DoH (Fixes Domestic Network Outage)
-- **Bulletproof `#DIRECT` Domestic DNS (`scripts/claude-defender.mjs`)**:
+- **Bulletproof `#DIRECT` Domestic DNS & Non-HK AI-Front Priority (`scripts/claude-defender.mjs`)**:
   - `generateClashScript()` now pins `direct-nameserver`, `proxy-server-nameserver`, and `nameserver-policy["geosite:cn,private"]` to pure-IP domestic DoH with explicit `#DIRECT` (`https://223.5.5.5/dns-query#DIRECT`, `https://1.12.12.12/dns-query#DIRECT`), sets `direct-nameserver-follow-policy: false`, strips stale `fallback` / `fallback-filter` and unsafe inherited policies pointing to dead local bridges (e.g. `127.0.0.1:17892`) or non-`DIRECT` proxies (`#US1`), adds top-level domestic DNS `DIRECT` rules + `GEOSITE,cn,DIRECT` / `GEOIP,CN,DIRECT,no-resolve` fallback, and enforces `ip-version: "ipv4"` + `udp: false` on SOCKS5 residential nodes.
+  - `AI前置-自动故障转移` now sorts candidates strictly by region priority (`US → JP → SG/TW → other overseas`) and excludes HK/MO/CN nodes when non-HK nodes exist (preventing subscriptions that list `香港` nodes first from locking AI traffic onto HK relays that block or time out AI domains), while `高速冲浪` retains HK nodes for fast non-AI downloads.
   - Overseas domains remain strictly on `1.1.1.1 / 8.8.8.8` DoH with `respect-rules: true` and `ipv6: false` (zero China/HK DNS leak).
 - **Layered Browser DoH (`harden --browser`)**:
   - Daily main browsers (Chrome/Edge) now harden WebRTC (`disable_non_proxied_udp`) and disable prefetch/background mode **without** forcing overseas Cloudflare DoH on domestic browsing (preventing domestic site outages when proxies/bridges are stopped and avoiding slow overseas CDN resolution).
