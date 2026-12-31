@@ -700,11 +700,13 @@ function main(config) {
       : null;
   };
   const parseCidr = (s) => {
-    const m = String(s || "").trim().match(/^(\d+\.\d+\.\d+\.\d+)(?:\/(\d{1,2}))?$/);
-    if (!m) return null;
-    const ip = toIpv4Num(m[1]);
-    const bits = m[2] === undefined ? 32 : Number(m[2]);
-    if (ip === null || bits < 0 || bits > 32) return null;
+    const raw = String(s || "").trim();
+    if (!raw || raw.indexOf(":") !== -1) return null;
+    const slash = raw.indexOf("/");
+    const ipStr = slash === -1 ? raw : raw.slice(0, slash);
+    const bits = slash === -1 ? 32 : Number(raw.slice(slash + 1));
+    const ip = toIpv4Num(ipStr);
+    if (ip === null || !Number.isInteger(bits) || bits < 0 || bits > 32) return null;
     const mask = bits === 0 ? 0 : ((0xffffffff << (32 - bits)) >>> 0);
     const start = (ip & mask) >>> 0;
     const end = (start + ((~mask) >>> 0)) >>> 0;
