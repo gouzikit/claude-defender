@@ -121,11 +121,12 @@
   - 确认住宅代理挂接了加密海外前置（绝非 `DIRECT`）；若无机场仅直连，改用 `type: socks5`（`udp: false`、`ip-version: ipv4`）而非明文 `http`；
   - **切勿**把 AI 域名塞进 `fake-ip-filter` 当作解法（对走 `HTTP_PROXY` 的 CLI / 隔离浏览器无效，且明文代理依然会被 SNI 掐断）。
 
-### 14. 一启动 Clash（TUN 模式）全机或 AI 工具（如 DeepSeek Harness / DSH）就断网，关掉 Clash 立刻恢复
-- **根因（两大常见诱因）**：
-  1. **全局 `UDP 443 (QUIC) REJECT` 误伤国内 QUIC 应用**：若把 `AND,((NETWORK,UDP),(DST-PORT,443)),REJECT` 放在所有国内规则之前，依赖 QUIC 的国内桌面工具（例如 DeepSeek Harness 连接 `harness.deepseek.com` 或部分国内 App）在开启 Clash TUN 后会被直接切断；
-  2. **Windows 防火墙残留失效旧 TUN 网卡 GUID**：旧版 Kill-Switch / Public 阻断规则的豁免列表里记录的是失效的旧 TUN 网卡 GUID，新版 Clash 启动新建 TUN 网卡（如 `Mihomo` / `US1Tun`）后被防火墙全部拦死。
+### 14. 一启动 Clash（TUN 模式）全机或 AI 工具（如 DeepSeek Harness / DSH）就断网，但走 `7897 / 7898` 代理端口却正常
+- **根因（三大常见诱因）**：
+  1. **`fake-ip-range` 与云桌面/VPN `tun.route-exclude-address` 网段重叠（最隐蔽！）**：常见云桌面/企业 VPN 会在 `tun.route-exclude-address` 中排除 `198.18.0.0/20`，若订阅默认 `fake-ip-range: 198.18.0.1/16`，系统分到的 Fake-IP 落在 `198.18.0.x` 会绕过 TUN，导致「走 7897/7898 端口正常、不走显式代理的系统级直连全挂」；
+  2. **全局 `UDP 443 (QUIC) REJECT` 误伤国内 QUIC 应用**：若把 `AND,((NETWORK,UDP),(DST-PORT,443)),REJECT` 放在所有国内规则之前，依赖 QUIC 的国内桌面工具（例如 DeepSeek Harness 连接 `harness.deepseek.com`）会被切断；
+  3. **Windows 防火墙残留失效旧 TUN 网卡 GUID**：旧版 Kill-Switch / Public 阻断规则豁免的是失效旧 TUN 网卡 GUID，新版 Clash 新建 TUN 网卡（如 `Mihomo` / `US1Tun`）后被防火墙拦死。
 - **解法**：
-  - 使用新版 `claude-defender` 生成的 `Script.js`：在 `UDP 443 REJECT` 之前放行 `DOMAIN-SUFFIX,deepseek.com,DIRECT` 以及 `AND,((NETWORK,UDP),(DST-PORT,443),(GEOSITE,cn)),DIRECT` / `GEOIP,CN`，**仅拦截海外/代理域名的 QUIC**，彻底不误伤国内 QUIC 应用；
+  - 使用新版 `claude-defender` 生成的 `Script.js`：已内置 **CIDR 重叠自动避让**（检测到 `tun.route-exclude-address` 与 `fake-ip-range` 重叠时自动迁至 `198.18.128.1/18` / `198.19.0.1/16`）以及 **国内/DeepSeek QUIC 优先放行**（在 `UDP 443 REJECT` 前放行 `deepseek.com`、`GEOSITE,cn`、`GEOIP,CN` 的 UDP 443）；
   - 若涉及 Windows 防火墙阻断：先备份防火墙状态（`netsh advfirewall export`），再按 `Get-NetAdapter` 查出的当前真实 TUN 网卡别名补入豁免（或在 Clash 中固定 `tun.device` 名称），日常主力 Windows 优先采用「应用级防火墙拦截」，详见 [firewall-and-ipv4.md](firewall-and-ipv4.md)。
 

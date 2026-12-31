@@ -1662,6 +1662,16 @@ test('v1.6.1 domestic DNS hard-isolation: #DIRECT pure-IP DoH, stale US1/bridge 
   const fastAuto = out['proxy-groups'].find((g) => g.name === '高速冲浪-自动测速');
   assert.ok(fastAuto.proxies.includes('香港800'));
 
+  // Cloud desktop / VPN TUN route-exclude-address overlap protection (198.18.0.0/20 vs 198.18.0.1/16)
+  const outCloudDesktop = sandbox.main({
+    proxies: [{ name: '美国633', type: 'ss', server: 'us1.example.com', port: 443 }],
+    'proxy-groups': [],
+    rules: ['MATCH,DIRECT'],
+    tun: { enable: true, 'route-exclude-address': ['198.18.0.0/20'] },
+    dns: { 'fake-ip-range': '198.18.0.1/16' },
+  });
+  assert.equal(outCloudDesktop.dns['fake-ip-range'], '198.18.128.1/18');
+
   // 2. auditClashDnsConfig flags dead local bridge / non-DIRECT domestic DNS as BLOCK, and passes clean #DIRECT config
   const badBridgeYaml = [
     'dns:',

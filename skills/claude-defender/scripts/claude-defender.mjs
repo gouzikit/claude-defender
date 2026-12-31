@@ -692,6 +692,39 @@ function main(config) {
   });
   delete nextDns.fallback;
   delete nextDns["fallback-filter"];
+  // 自动避让 tun.route-exclude-address（如云桌面/企业 VPN 排除 198.18.0.0/20），防止 fake-ip 落入排除段导致 TUN 全部断连
+  const toIpv4Num = (ip) => {
+    const parts = String(ip || "").split(".").map(Number);
+    return parts.length === 4 && parts.every((n) => Number.isInteger(n) && n >= 0 && n <= 255)
+      ? (((parts[0] << 24) >>> 0) + (parts[1] << 16) + (parts[2] << 8) + parts[3]) >>> 0
+      : null;
+  };
+  const parseCidr = (s) => {
+    const m = String(s || "").trim().match(/^(\d+\.\d+\.\d+\.\d+)(?:\/(\d{1,2}))?$/);
+    if (!m) return null;
+    const ip = toIpv4Num(m[1]);
+    const bits = m[2] === undefined ? 32 : Number(m[2]);
+    if (ip === null || bits < 0 || bits > 32) return null;
+    const mask = bits === 0 ? 0 : ((0xffffffff << (32 - bits)) >>> 0);
+    const start = (ip & mask) >>> 0;
+    const end = (start + ((~mask) >>> 0)) >>> 0;
+    return { start, end };
+  };
+  const cidrsOverlap = (a, b) => a && b && a.start <= b.end && b.start <= a.end;
+  const tunExcludes = (config.tun && Array.isArray(config.tun["route-exclude-address"]))
+    ? config.tun["route-exclude-address"].map(parseCidr).filter(Boolean)
+    : [];
+  if (tunExcludes.length) {
+    const curFake = parseCidr(nextDns["fake-ip-range"] || "198.18.0.1/16");
+    if (curFake && tunExcludes.some((ex) => cidrsOverlap(curFake, ex))) {
+      const safeCandidates = ["198.18.128.1/18", "198.19.0.1/16", "198.19.128.1/18"];
+      const safe = safeCandidates.find((c) => {
+        const parsed = parseCidr(c);
+        return parsed && !tunExcludes.some((ex) => cidrsOverlap(parsed, ex));
+      });
+      if (safe) nextDns["fake-ip-range"] = safe;
+    }
+  }
   config.dns = nextDns;
 
   if (!Array.isArray(config.proxies)) config.proxies = [];
