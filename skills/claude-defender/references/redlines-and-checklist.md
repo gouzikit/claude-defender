@@ -112,3 +112,18 @@
   - **国内外 DNS 硬隔离**：国内直连与 `geosite:cn,private` 统一使用纯 IP 国内 DoH 并显式加 `#DIRECT`（`https://223.5.5.5/dns-query#DIRECT`、`https://1.12.12.12/dns-query#DIRECT`），设置 `direct-nameserver-follow-policy: false` 并清理旧 `fallback`；海外域名继续走 `1.1.1.1 / 8.8.8.8` DoH + `respect-rules: true`（零中国/香港 DNS 泄露）。
   - **浏览器 DoH 分层**：日常主浏览器保持系统自动 DNS（交由 Clash 做国内外分流），仅加固 WebRTC；如之前锁过主浏览器海外 DoH，关闭浏览器后运行 `node scripts/claude-defender.mjs harden --browser --restore-main-doh` 一键恢复。只有 Claude 专属隔离浏览器（`browser --slot`）才单独锁定海外 DoH。
 
+### 13. `api.ipify.org` 能通，但访问 `chatgpt.com` / `claude.ai` / `api.anthropic.com` 超时（切勿用 `fake-ip-filter` 硬绕）
+- **根因（两大高频诱因）**：
+  1. **机场前置默认落到了香港节点**：国内机场订阅通常把香港节点排在最前面，若 `AI前置-自动故障转移` 未按地区排序，会优先锁死在 `香港` 节点上，而大量机场的香港节点会屏蔽或超时 AI 域名；
+  2. **明文 `http://` 住宅代理裸连跨境**：未挂接加密机场前置（`dialer-proxy` 缺失或误选 `DIRECT`）时，国内直接发送明文 `CONNECT chatgpt.com:443` 易被跨境阻断超时，而按纯 IP 连接看似能通，容易误导排查去魔改 `fake-ip-filter`。
+- **解法**：
+  - 使用 `claude-defender`（`v1.6.1+`）生成的 `Script.js`：`AI前置-自动故障转移` 会严格按 **美国 → 日本 → 新加坡/台湾 → 其他海外** 排序并默认排除香港/澳门/中国节点（仅 `高速冲浪` 保留香港）；
+  - 确认住宅代理挂接了加密海外前置（绝非 `DIRECT`）；若无机场仅直连，改用 `type: socks5`（`udp: false`、`ip-version: ipv4`）而非明文 `http`；
+  - **切勿**把 AI 域名塞进 `fake-ip-filter` 当作解法（对走 `HTTP_PROXY` 的 CLI / 隔离浏览器无效，且明文代理依然会被 SNI 掐断）。
+
+### 14. 一启动 Clash（TUN 模式）全机或 AI 工具就断网，关掉 Clash 立刻恢复
+- **根因**：电脑上残留旧版 Windows 防火墙 Kill-Switch / Public 配置文件阻断规则，豁免列表里记录的是**已经失效的旧 TUN 虚拟网卡 GUID**；新版 Clash 启动后新建的 TUN 网卡（如 `Mihomo` / `US1Tun`）不在豁免名单里，出站连接被防火墙全部拦死。
+- **解法**：
+  - 先备份防火墙状态（`netsh advfirewall export`），再按 `Get-NetAdapter` 查出的当前真实 TUN 网卡别名补入豁免（或在 Clash 中固定 `tun.device` 名称），不要依赖易变的虚拟网卡 GUID；
+  - 在日常主力 Windows 上优先使用「应用级防火墙拦截（仅限制目标可执行文件直连公网，保留 `127.0.0.1`）」而非整机 Public 出站封锁，详见 [firewall-and-ipv4.md](firewall-and-ipv4.md)。
+

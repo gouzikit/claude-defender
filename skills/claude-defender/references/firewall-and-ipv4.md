@@ -98,6 +98,11 @@ New-NetFirewallRule -DisplayName $RuleName `
 Get-NetFirewallRule -DisplayName "ClaudeDefender-*" | Remove-NetFirewallRule
 ```
 
+> [!WARNING]
+> **Windows Clash TUN 虚拟网卡 GUID 漂移避坑（真实踩坑）**：
+> - **绝不要**在日常主力机上用「Public 配置文件默认阻断出站 + 按旧 TUN 虚拟网卡 GUID 豁免」的方式写 Kill-Switch。Clash Verge Rev 升级、切换配置或重建 TUN 网卡（如 `Mihomo` / `Meta` / `US1Tun`）后，新网卡的 GUID 会变化，**旧豁免瞬间失效，表现为“一开 Clash 全机或 AI 工具断网，关掉 Clash 立刻恢复”**。
+> - 如需对 Clash TUN 做防火墙兼容：在 Clash 配置中显式固定 `tun.device` 名称，优先按**进程（`verge-mihomo.exe`）**或**当前真实网卡别名（`InterfaceAlias`）**放行，修改前先用 `netsh advfirewall export` 备份防火墙状态，排障时用 `Get-NetAdapter` + `Get-NetFirewallProfile` 核对新 TUN 网卡是否被拦。
+
 ### 2. macOS PF（使用独立 Anchor，随时零残留撤销）
 
 思路：在专用隔离机/VM 上通过独立 anchor（`com.claude-defender`）仅允许访问 `lo0`、局域网与上游代理服务器，绝不直接覆写系统 `/etc/pf.conf` 默认规则：
