@@ -1671,6 +1671,9 @@ test('v1.6.1 domestic DNS hard-isolation: #DIRECT pure-IP DoH, stale US1/bridge 
     dns: { 'fake-ip-range': '198.18.0.1/16' },
   });
   assert.equal(outCloudDesktop.dns['fake-ip-range'], '198.18.128.1/18');
+  assert.ok(outCloudDesktop.dns['fake-ip-filter'].includes('*.baidupcs.com'));
+  assert.ok(outCloudDesktop.dns['fake-ip-filter'].includes('localhost.ptlogin2.qq.com'));
+  assert.ok(!outCloudDesktop.dns['fake-ip-filter'].some((x) => /anthropic|claude|openai|chatgpt/i.test(x)));
 
   // 2. auditClashDnsConfig flags dead local bridge / non-DIRECT domestic DNS as BLOCK, and passes clean #DIRECT config
   const badBridgeYaml = [

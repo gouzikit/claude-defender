@@ -692,6 +692,31 @@ function main(config) {
   });
   delete nextDns.fallback;
   delete nextDns["fallback-filter"];
+  // 合并基础 fake-ip-filter（保护局域网、Windows 联网图标、QQ/微信/百度网盘本地回环唤起，不放入任何海外/AI 域名）
+  const BASE_FAKE_IP_FILTER = [
+    "+.lan",
+    "+.local",
+    "+.localhost",
+    "+.home.arpa",
+    "+.msftconnecttest.com",
+    "+.msftncsi.com",
+    "localhost.ptlogin2.qq.com",
+    "localhost.sec.qq.com",
+    "localhost.weixin.qq.com",
+    "*.pcs.baidu.com",
+    "*.baidupcs.com",
+    "time.*.com",
+    "ntp.*.com",
+    "+.pool.ntp.org",
+    "+.stun.*.*",
+    "+.stun.*.*.*",
+  ];
+  const prevFakeFilter = Array.isArray(prevDns["fake-ip-filter"]) ? prevDns["fake-ip-filter"] : [];
+  const mergedFakeFilter = [...prevFakeFilter];
+  for (const item of BASE_FAKE_IP_FILTER) {
+    if (mergedFakeFilter.indexOf(item) === -1) mergedFakeFilter.push(item);
+  }
+  nextDns["fake-ip-filter"] = mergedFakeFilter;
   // 自动避让 tun.route-exclude-address（如云桌面/企业 VPN 排除 198.18.0.0/20），防止 fake-ip 落入排除段导致 TUN 全部断连
   const toIpv4Num = (ip) => {
     const parts = String(ip || "").split(".").map(Number);
@@ -1599,10 +1624,17 @@ function cmdClash(flags) {
     if (flags.out) console.log(`✅ 已写入本地账号端口清单：${mfPath}`);
   }
   if (flags.out) {
-    fs.writeFileSync(flags.out, script, 'utf8');
-    console.log(`✅ 已生成 Clash Verge 扩展脚本：${flags.out}`);
+    fs.writeFileSync(flags.out, script, { encoding: 'utf8', mode: 0o600 });
+    if (process.platform !== 'win32') {
+      try { fs.chmodSync(flags.out, 0o600); } catch { /* ignore */ }
+    } else {
+      const me = process.env.USERDOMAIN && process.env.USERNAME ? `${process.env.USERDOMAIN}\\${process.env.USERNAME}` : os.userInfo().username;
+      try { spawnSync('icacls', [flags.out, '/inheritance:r', '/grant:r', `${me}:(F)`], { stdio: 'ignore', windowsHide: true }); } catch { /* ignore */ }
+    }
+    console.log(`✅ 已生成 Clash Verge 扩展脚本（仅当前用户可读）：${flags.out}`);
     console.log('端口映射（已脱敏，不含上游密码）：');
     for (const m of mappings) console.log(`  账号 ${m.slot} → ${m.localUrl} (${m.type} ${m.host}:${m.port})`);
+    console.log('提示：导入 Clash 并刷新订阅后，请在面板确认「AI前置中转」选中「AI前置-自动故障转移」，并安全删除临时 proxies.txt（零凭据进 Clash 可改用 socks5-http-bridge --front-port）。');
   } else {
     process.stdout.write(script);
   }
