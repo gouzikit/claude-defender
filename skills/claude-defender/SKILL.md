@@ -65,6 +65,7 @@ node scripts/claude-defender.mjs audit --ports 7898,7901,7902,7903 --html --open
 - 绝不混用 Claude Desktop 桌面端与多账号 CLI（桌面端单实例易串号）。
 - 绝不直接复制 `.claude.json` 到其他账号目录（会复制 `userID` 造成同设备强关联）。
 - 绝不触碰买来的成品号、第三方代充、共享信用卡、一次性接码邮箱、免费 VPN 浏览器扩展。
+- 绝不把国内 DNS（`direct-nameserver` / `proxy-server-nameserver` / `geosite:cn,private`）指向本地桥接端口（如 `127.0.0.1:17892`）或海外代理节点——必须使用带 `#DIRECT` 的纯 IP 国内 DoH（`https://223.5.5.5/dns-query#DIRECT`、`https://1.12.12.12/dns-query#DIRECT`）且 `direct-nameserver-follow-policy: false`；也绝不把用户日常主浏览器全局锁死在海外 DoH（仅隔离槽位浏览器单独锁海外 DoH），防止代理/桥接未启动时国内全网断连。
 
 ---
 
@@ -181,7 +182,7 @@ node scripts/claude-defender.mjs audit --json
 - [ ] `audit` 结论为 `PASS`（0 个 `BLOCK` 项）。
 - [ ] 每个槽位出口 IP 均互不相同，且国家/地区不在受限名单（`CN/HK/MO/RU/BY/IR/KP/CU/SY`）。
 - [ ] Cloudflare Trace 节点（`CF:xxx`）落在出口 IP 同区域（如美东 `IAD`/`EWR`，绝不落 `HKG`/`SIN`）。
-- [ ] 本机公网 IPv6 = 0，浏览器 DoH = `secure`，WebRTC = `disable_non_proxied_udp`。
+- [ ] 本机公网 IPv6 = 0，Clash 国内外 DNS 硬隔离检查通过（国内纯 IP DoH `#DIRECT`、海外走海外 DoH，0 项 `clash-dns` 风险），日常主浏览器 WebRTC = `disable_non_proxied_udp`（保留自动 DNS 交由 Clash 分流），隔离槽位浏览器 DoH = `secure`。
 - [ ] 所有 `~/.claude*` 目录均独立 `userID`，且已写入三大关闭遥测变量。
 
 ---
